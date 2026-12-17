@@ -116,10 +116,9 @@ pub struct Entry {
     /// Grow the re-run delay exponentially (delay × 2^(attempt-1), capped).
     #[serde(default)]
     pub rerun_backoff: bool,
-    /// Set when `error_policy` is `StopRuns` and the entry failed: auto-starts
-    /// are skipped until the user starts it manually.
-    #[serde(default)]
-    pub halted: bool,
+    /// Whether the entry is active. Deactivated entries do not run automatically.
+    #[serde(default = "default_true")]
+    pub active: bool,
     /// Stamp of the last scheduled instant that fired; prevents double runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_fired: Option<String>,
@@ -157,6 +156,34 @@ pub struct LogLine {
     pub ts: u64,
 }
 
+/// When a command step should run based on passed CLI args.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AliasRuleMode {
+    /// Run only when the rule matches.
+    Active,
+    /// Skip when the rule matches.
+    Deactive,
+}
+
+/// How multiple arg tokens are combined in a rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AliasRuleOp {
+    And,
+    Or,
+}
+
+/// Activation/deactivation rule for an alias command step.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AliasArgRule {
+    pub mode: AliasRuleMode,
+    pub operator: AliasRuleOp,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
 /// One command step in a multi-command alias.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -166,6 +193,9 @@ pub struct AliasCommand {
     /// Whether extra CLI args are appended to this command.
     #[serde(default)]
     pub accepts_args: bool,
+    /// Optional activation/deactivation rule based on passed args.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<AliasArgRule>,
 }
 
 /// A command alias invokable as `osu <name> [args...]`.
@@ -189,6 +219,12 @@ impl Alias {
         self.dir = self.dir.trim().to_string();
         for c in &mut self.commands {
             c.command = c.command.trim().to_string();
+            if let Some(rule) = &mut c.rule {
+                for arg in &mut rule.args {
+                    *arg = arg.trim().to_string();
+                }
+                rule.args.retain(|a| !a.is_empty());
+            }
         }
         self.commands.retain(|c| !c.command.is_empty());
         if !self.commands.is_empty() && !self.commands.iter().any(|c| c.accepts_args) {

@@ -175,7 +175,6 @@ impl Manager {
 
     pub fn add_entry(&self, mut entry: Entry) -> Entry {
         entry.id = format!("e{}-{}", now_ms(), self.next_seq());
-        entry.halted = false;
         entry.last_fired = None;
         if let Ok(mut entries) = self.entries.lock() {
             entries.push(entry.clone());
@@ -233,6 +232,16 @@ impl Manager {
         if alias.commands.is_empty() {
             return Err("at least one command is required".into());
         }
+        for c in &alias.commands {
+            if let Some(rule) = &c.rule {
+                if rule.args.is_empty() {
+                    return Err("alias rule must have at least one arg".into());
+                }
+                if rule.args.iter().any(|a| a.chars().any(char::is_whitespace)) {
+                    return Err("alias rule args cannot contain whitespace".into());
+                }
+            }
+        }
         if alias
             .name
             .chars()
@@ -258,6 +267,16 @@ impl Manager {
         }
         if alias.commands.is_empty() {
             return Err("at least one command is required".into());
+        }
+        for c in &alias.commands {
+            if let Some(rule) = &c.rule {
+                if rule.args.is_empty() {
+                    return Err("alias rule must have at least one arg".into());
+                }
+                if rule.args.iter().any(|a| a.chars().any(char::is_whitespace)) {
+                    return Err("alias rule args cannot contain whitespace".into());
+                }
+            }
         }
         if alias
             .name
@@ -355,8 +374,8 @@ impl Manager {
             .cloned()
             .ok_or_else(|| "entry not found".to_string())?;
 
-        if auto && entry.halted {
-            return Err("runs halted after an error — start it manually to resume".into());
+        if !entry.active && auto {
+            return Err("entry is deactivated".into());
         }
 
         let command = entry.command.trim().to_string();
@@ -430,15 +449,15 @@ impl Manager {
             exits.remove(id);
         }
         if !auto {
-            // A manual start resets the error re-run budget and resumes an
-            // entry halted by "stop future runs".
+            // A manual start resets the error re-run budget and reactivates an
+            // entry deactivated by "stop future runs".
             if let Ok(mut p) = self.rerun_progress.lock() {
                 p.remove(id);
             }
-            if entry.halted {
+            if !entry.active {
                 if let Ok(mut entries) = self.entries.lock() {
                     if let Some(e) = entries.iter_mut().find(|e| e.id == id) {
-                        e.halted = false;
+                        e.active = true;
                     }
                 }
                 self.save();
@@ -506,13 +525,13 @@ impl Manager {
                         ErrorPolicy::StopRuns => {
                             if let Ok(mut entries) = manager.entries.lock() {
                                 if let Some(e) = entries.iter_mut().find(|e| e.id == id) {
-                                    e.halted = true;
+                                    e.active = false;
                                 }
                             }
                             manager.save();
                             manager.sys(
                                 &id,
-                                "runs halted after error — start manually to resume".to_string(),
+                                "deactivated after error — start manually to resume".to_string(),
                             );
                         }
                         ErrorPolicy::Rerun => {
@@ -550,13 +569,13 @@ impl Manager {
                                 // spent — give up and stop future runs.
                                 if let Ok(mut entries) = manager.entries.lock() {
                                     if let Some(e) = entries.iter_mut().find(|e| e.id == id) {
-                                        e.halted = true;
+                                        e.active = false;
                                     }
                                 }
                                 manager.save();
                                 manager.sys(
                                     &id,
-                                    "rerun limit reached — future runs stopped (start manually to resume)"
+                                    "rerun limit reached — deactivated (start manually to resume)"
                                         .to_string(),
                                 );
                             }
@@ -598,9 +617,9 @@ impl Manager {
         Ok(())
     }
 
-    /// Start every entry (manual "Start all"); returns errors for failures.
+    /// Start every active entry (manual "Start all"); returns errors for failures.
     pub fn start_all(self: &Arc<Self>) -> Vec<String> {
-        self.start_matching(|e| !e.command.trim().is_empty(), false)
+        self.start_matching(|e| e.active && !e.command.trim().is_empty(), false)
     }
 
     /// Start the entries triggered by service start — used once at boot.
@@ -608,8 +627,8 @@ impl Manager {
         self.start_matching(
             |e| {
                 e.trigger == Trigger::Startup
+                    && e.active
                     && !e.command.trim().is_empty()
-                    && !e.halted
             },
             true,
         )

@@ -42,13 +42,13 @@ export interface Entry {
   rerunDelay: number;
   /** Grow the re-run delay exponentially. */
   rerunBackoff: boolean;
-  /** Set by "stop future runs" after an error; manual start resumes. */
-  halted: boolean;
+  /** Whether the entry is active. Deactivated entries do not run automatically. */
+  active: boolean;
   lastFired?: string;
 }
 
 /** Payload for creating an entry (the service assigns id and bookkeeping). */
-export type EntryPayload = Omit<Entry, "id" | "lastFired" | "halted">;
+export type EntryPayload = Omit<Entry, "id" | "lastFired">;
 
 export type LogStream = "stdout" | "stderr" | "sys";
 
@@ -61,9 +61,19 @@ export interface LogLine {
   ts: number;
 }
 
+export type AliasRuleMode = "active" | "deactive";
+export type AliasRuleOp = "and" | "or";
+
+export interface AliasArgRule {
+  mode: AliasRuleMode;
+  operator: AliasRuleOp;
+  args: string[];
+}
+
 export interface AliasCommand {
   command: string;
   acceptsArgs: boolean;
+  rule?: AliasArgRule | null;
 }
 
 export interface Alias {

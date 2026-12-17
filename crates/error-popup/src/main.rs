@@ -163,7 +163,7 @@ fn build_html(p: &Payload) -> String {
       const entry = (s.entries || []).find(e => e.id === ID);
       if (!entry) throw new Error('Entry not found');
       entry.errorPolicy = 'stopRuns';
-      entry.halted = true;
+      entry.active = false;
       const r = await fetch(BASE + '/api/entries', {{
         method:'PUT', headers:{{'Content-Type':'application/json'}},
         body: JSON.stringify({{entry}})

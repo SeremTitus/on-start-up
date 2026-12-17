@@ -169,6 +169,25 @@ try {{
   foreach ($step in $commands) {{
     $cmd = [string]$step.command
     if ([string]::IsNullOrWhiteSpace($cmd)) {{ continue }}
+    $rule = $step.rule
+    if ($null -ne $rule) {{
+      $ruleArgs = @($rule.args | Where-Object {{ -not [string]::IsNullOrWhiteSpace([string]$_) }} | ForEach-Object {{ [string]$_ }})
+      if ($ruleArgs.Count -gt 0) {{
+        $op = ([string]$rule.operator).ToLowerInvariant()
+        $mode = ([string]$rule.mode).ToLowerInvariant()
+        $matched = $false
+        if ($op -eq 'and') {{
+          $matched = $true
+          foreach ($ra in $ruleArgs) {{ if ($rest -notcontains $ra) {{ $matched = $false; break }} }}
+        }} else {{
+          foreach ($ra in $ruleArgs) {{ if ($rest -contains $ra) {{ $matched = $true; break }} }}
+        }}
+        $shouldRun = $true
+        if ($mode -eq 'active') {{ $shouldRun = $matched }}
+        elseif ($mode -eq 'deactive') {{ $shouldRun = -not $matched }}
+        if (-not $shouldRun) {{ continue }}
+      }}
+    }}
     $accepts = $false
     if ($null -ne $step.acceptsArgs) {{ $accepts = [bool]$step.acceptsArgs }}
     if ($accepts -and $quotedRest.Count -gt 0) {{
@@ -336,6 +355,19 @@ for step in commands:
     cmd = str((step or {{}}).get("command") or "")
     if not cmd.strip():
         continue
+    rule = (step or {{}}).get("rule")
+    if isinstance(rule, dict):
+        rule_args = [str(x).strip() for x in (rule.get("args") or []) if str(x).strip()]
+        if rule_args:
+            op = str(rule.get("operator") or "or").lower()
+            mode = str(rule.get("mode") or "active").lower()
+            if op == "and":
+                matched = all(a in rest for a in rule_args)
+            else:
+                matched = any(a in rest for a in rule_args)
+            should_run = matched if mode == "active" else (not matched if mode == "deactive" else True)
+            if not should_run:
+                continue
     accepts = bool((step or {{}}).get("acceptsArgs"))
     if accepts and rest:
         cmd = cmd + " " + " ".join(shlex.quote(x) for x in rest)

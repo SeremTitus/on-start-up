@@ -44,7 +44,7 @@ $entry = @{
   errorReruns = -1
   rerunDelay = 3
   rerunBackoff = $false
-  halted = $false
+  active = $true
 }
 
 $added = Invoke-RestMethod -Uri "$base/api/entries" -Method Post -ContentType "application/json" -Body ($entry | ConvertTo-Json -Depth 6)

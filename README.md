@@ -31,6 +31,7 @@
 ### Command aliases
 - **Alias tab**: Create, edit, duplicate, and remove command aliases.
 - **Terminal command**: Run aliases as `<command> <alias> [args...]` (default command: `osu`).
+- **Arg rules**: Per-command activation/deactivation rules based on passed args (exact token match, `AND`/`OR`), e.g. run a command only when `--pass` or `-p` is present.
 - **Editable command name**: Change the registered CLI command name from the Alias tab.
 - **Active alias**: Enable/disable PATH registration for the alias command from the top bar.
 - **Cross-platform shim**: Windows registers a `.cmd`/PowerShell shim; Unix/macOS/Linux installs an executable Python 3 shim and adds the bin directory to shell profile PATH.

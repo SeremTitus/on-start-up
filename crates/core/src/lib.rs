@@ -9,7 +9,10 @@ pub mod model;
 pub mod trigger;
 
 pub use manager::Manager;
-pub use model::{Alerts, Alias, AliasCommand, CustomSound, Entry, ErrorPolicy, Event, LogLine, Settings, Trigger};
+pub use model::{
+    Alerts, Alias, AliasArgRule, AliasCommand, AliasRuleMode, AliasRuleOp, CustomSound, Entry,
+    ErrorPolicy, Event, LogLine, Settings, Trigger,
+};
 
 /// Bundle identifier; also the folder name inside the OS config directory.
 pub const IDENTIFIER: &str = "com.seremtitus.onstartup";

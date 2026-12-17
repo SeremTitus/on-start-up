@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import * as api from "./api";
 import type {
   Alias,
+  AliasArgRule,
   AliasCommand,
   Alerts,
   CustomSound,
@@ -20,7 +21,7 @@ import {
   TONE_LIST,
   unlockAudio,
 } from "./sound";
-import { ArrowUpRightIcon, BackIcon, ChevronDownIcon, ChevronUpIcon, CopyIcon, DuplicateIcon, InfinityIcon, PencilIcon, ShieldIcon, TerminalIcon } from "./icons";
+import { ArrowUpRightIcon, BackIcon, ChevronDownIcon, ChevronUpIcon, CopyIcon, DuplicateIcon, InfinityIcon, PencilIcon, ShieldIcon, SlidersIcon, TerminalIcon } from "./icons";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { sendNotification } from "@tauri-apps/plugin-notification";
@@ -130,7 +131,7 @@ function ErrorPopupView() {
       const state = await api.getState();
       const entry = state.entries.find((e) => e.id === data.id);
       if (entry) {
-        await api.updateEntry({ ...entry, errorPolicy: "stopRuns", halted: true });
+        await api.updateEntry({ ...entry, errorPolicy: "stopRuns", active: false });
       }
       await close();
     } catch (e) {
@@ -557,6 +558,7 @@ interface EntryFormProps {
       errorReruns: number;
       rerunDelay: number;
       rerunBackoff: boolean;
+      active: boolean;
     },
     startNow: boolean,
   ) => void;
@@ -568,6 +570,7 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
   const [dir, setDir] = useState(entry?.dir ?? "");
   const [command, setCommand] = useState(entry?.command ?? "");
   const [startNow, setStartNow] = useState(true);
+  const [active] = useState(entry?.active ?? true);
   const firstField = useRef<HTMLInputElement>(null);
 
   // --- trigger (run) ---
@@ -776,6 +779,7 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
               errorReruns,
               rerunDelay,
               rerunBackoff,
+              active,
             },
             entry ? false : startNow,
           );
@@ -1148,6 +1152,150 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
   );
 }
 
+function formatAliasRule(rule?: AliasArgRule | null): string | null {
+  if (!rule || !rule.args?.length) return null;
+  const mode = rule.mode === "active" ? "active if" : "deactive if";
+  const op = rule.operator === "and" ? "AND" : "OR";
+  return `${mode} ${rule.args.join(` ${op} `)}`;
+}
+
+function parseRuleArgs(text: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of text.split(/[\s,]+/)) {
+    const arg = raw.trim();
+    if (!arg || seen.has(arg)) continue;
+    seen.add(arg);
+    out.push(arg);
+  }
+  return out;
+}
+
+interface AliasRuleModalProps {
+  rule: AliasArgRule | null;
+  onSave: (rule: AliasArgRule | null) => void;
+  onCancel: () => void;
+}
+
+function AliasRuleModal({ rule, onSave, onCancel }: AliasRuleModalProps) {
+  const [mode, setMode] = useState<"always" | "active" | "deactive">(rule?.mode ?? "always");
+  const [operator, setOperator] = useState<"or" | "and">(rule?.operator ?? "or");
+  const [argsText, setArgsText] = useState(rule?.args?.join(" ") ?? "");
+  const [err, setErr] = useState<string | null>(null);
+  const args = parseRuleArgs(argsText);
+
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setErr(null);
+    if (mode === "always") {
+      onSave(null);
+      return;
+    }
+    if (args.length === 0) {
+      setErr("Add at least one arg token (e.g. --pass or -p).");
+      return;
+    }
+    if (args.some((a) => /\s/.test(a))) {
+      setErr("Rule args cannot contain whitespace.");
+      return;
+    }
+    onSave({ mode, operator, args });
+  };
+
+  const summary =
+    mode === "always"
+      ? "Always runs."
+      : args.length === 0
+        ? `Set arg tokens to ${mode === "active" ? "activate" : "deactivate"} this command.`
+        : `${mode === "active" ? "Runs only" : "Skips"} when ${args.join(` ${operator.toUpperCase()} `)} ${operator === "and" ? "are all present" : "is present"}.`;
+
+  return (
+    <div
+      className="modal-backdrop rule-modal-backdrop"
+      onMouseDown={(e) => {
+        e.stopPropagation();
+        onCancel();
+      }}
+    >
+      <form className="modal rule-modal" onMouseDown={(e) => e.stopPropagation()} onSubmit={submit}>
+        <h2>Command rules</h2>
+        <div className="modal-body">
+          <label className="modal-field">
+            <span>Mode</span>
+            <div className="segmented cols-3 rule-segmented" role="radiogroup" aria-label="Rule mode">
+              {(["always", "active", "deactive"] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  className={`segment ${mode === m ? "on" : ""}`}
+                  aria-pressed={mode === m}
+                  onClick={() => setMode(m)}
+                >
+                  {m === "always" ? "Always" : m === "active" ? "Active if" : "Deactive if"}
+                </button>
+              ))}
+            </div>
+          </label>
+
+          {mode !== "always" && (
+            <>
+              <label className="modal-field">
+                <span>Match operator</span>
+                <div className="segmented cols-2 rule-segmented" role="radiogroup" aria-label="Rule operator">
+                  {(["or", "and"] as const).map((op) => (
+                    <button
+                      key={op}
+                      type="button"
+                      className={`segment ${operator === op ? "on" : ""}`}
+                      aria-pressed={operator === op}
+                      onClick={() => setOperator(op)}
+                    >
+                      {op === "or" ? "OR (any)" : "AND (all)"}
+                    </button>
+                  ))}
+                </div>
+              </label>
+
+              <label className="modal-field">
+                <span>Arg tokens</span>
+                <input
+                  className="mono"
+                  value={argsText}
+                  onChange={(e) => setArgsText(e.target.value)}
+                  placeholder="e.g. --pass -p"
+                  spellCheck={false}
+                  autoFocus
+                />
+                <div className="modal-hint">
+                  Space or comma separated. Matched as exact passed args.
+                </div>
+              </label>
+
+              {args.length > 0 && (
+                <div className="rule-token-list" aria-label="Parsed rule args">
+                  {args.map((a) => (
+                    <span key={a} className="rule-token"><code>{a}</code></span>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+
+          <div className="rule-summary muted">{summary}</div>
+          {err && <div className="error-bar" style={{ marginTop: 4 }}>{err}</div>}
+        </div>
+        <div className="modal-actions">
+          <span className="muted" style={{ fontSize: 11 }}>Args passing stays unchanged.</span>
+          <div className="modal-actions-right">
+            <button type="button" className="btn" onClick={onCancel}>Cancel</button>
+            <button type="submit" className="btn primary">Save rule</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Alias form
 // ---------------------------------------------------------------------------
@@ -1164,10 +1312,17 @@ function AliasForm({ alias, commandName, onSubmit, onCancel }: AliasFormProps) {
   const [dir, setDir] = useState(alias?.dir ?? "");
   const [commands, setCommands] = useState<AliasCommand[]>(
     alias?.commands?.length
-      ? alias.commands.map((c) => ({ command: c.command, acceptsArgs: !!c.acceptsArgs }))
+      ? alias.commands.map((c) => ({
+          command: c.command,
+          acceptsArgs: !!c.acceptsArgs,
+          rule: c.rule?.args?.length
+            ? { mode: c.rule.mode, operator: c.rule.operator, args: [...c.rule.args] }
+            : undefined,
+        }))
       : [{ command: "", acceptsArgs: true }],
   );
   const [err, setErr] = useState<string | null>(null);
+  const [ruleEditIdx, setRuleEditIdx] = useState<number | null>(null);
   const cmd = commandName.trim() || "osu";
   const preview = `${cmd} ${name.trim() || "<alias>"} [args...]`;
 
@@ -1192,9 +1347,20 @@ function AliasForm({ alias, commandName, onSubmit, onCancel }: AliasFormProps) {
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErr(null);
-    const cleaned = commands
-      .map((c) => ({ command: c.command.trim(), acceptsArgs: !!c.acceptsArgs }))
-      .filter((c) => c.command.length > 0);
+    const cleaned: AliasCommand[] = [];
+    for (const c of commands) {
+      const command = c.command.trim();
+      if (!command) continue;
+      let rule: AliasArgRule | undefined;
+      if (c.rule) {
+        const args = parseRuleArgs(c.rule.args.join(" "));
+        if (args.length === 0) {
+          return setErr("A command rule is enabled but has no arg tokens.");
+        }
+        rule = { mode: c.rule.mode, operator: c.rule.operator, args };
+      }
+      cleaned.push({ command, acceptsArgs: !!c.acceptsArgs, ...(rule ? { rule } : {}) });
+    }
     if (!name.trim()) return setErr("Alias name is required.");
     if (cleaned.length === 0) return setErr("At least one command is required.");
     if (!cleaned.some((c) => c.acceptsArgs)) cleaned[cleaned.length - 1].acceptsArgs = true;
@@ -1244,6 +1410,15 @@ function AliasForm({ alias, commandName, onSubmit, onCancel }: AliasFormProps) {
                       gets extra args
                     </label>
                     <div className="alias-cmd-item-actions">
+                      <button
+                        type="button"
+                        className={`icon-btn ${c.rule?.args?.length ? "icon-btn-active" : ""}`}
+                        title={c.rule?.args?.length ? `Rules: ${formatAliasRule(c.rule)}` : "Configure rules"}
+                        aria-label="Configure command rules"
+                        onClick={() => setRuleEditIdx(i)}
+                      >
+                        <SlidersIcon className="icon-sm" />
+                      </button>
                       <button type="button" className="icon-btn" title="Move up" onClick={() => moveCmd(i, -1)} disabled={i === 0}>
                         <ChevronUpIcon className="icon-sm" />
                       </button>
@@ -1262,6 +1437,12 @@ function AliasForm({ alias, commandName, onSubmit, onCancel }: AliasFormProps) {
                     placeholder="e.g. npm run dev"
                     spellCheck={false}
                   />
+                  {c.rule?.args?.length ? (
+                    <div className="alias-cmd-rule-summary">
+                      <span className="alias-rule-badge">{c.rule.mode === "active" ? "Active" : "Deactive"}</span>
+                      <span className="muted">{formatAliasRule(c.rule)}</span>
+                    </div>
+                  ) : null}
                 </div>
               ))}
             </div>
@@ -1309,6 +1490,16 @@ function AliasForm({ alias, commandName, onSubmit, onCancel }: AliasFormProps) {
           </div>
         </div>
       </form>
+      {ruleEditIdx !== null && commands[ruleEditIdx] && (
+        <AliasRuleModal
+          rule={commands[ruleEditIdx].rule ?? null}
+          onSave={(rule) => {
+            setCmd(ruleEditIdx, { rule: rule ?? undefined });
+            setRuleEditIdx(null);
+          }}
+          onCancel={() => setRuleEditIdx(null)}
+        />
+      )}
     </div>
   );
 }
@@ -1325,6 +1516,7 @@ interface EntryCardProps {
   onSelect: () => void;
   onStart: () => void;
   onStop: () => void;
+  onToggleActive: () => void;
   onDuplicate: () => void;
   onEdit: () => void;
   onRemove: () => void;
@@ -1334,7 +1526,7 @@ function EntryCard(props: EntryCardProps) {
   const { entry, running, errored, selected } = props;
   return (
     <div
-      className={`entry ${selected ? "selected" : ""}`}
+      className={`entry ${selected ? "selected" : ""} ${!entry.active ? "inactive" : ""}`}
       onClick={props.onSelect}
     >
       <div className="entry-head">
@@ -1345,6 +1537,17 @@ function EntryCard(props: EntryCardProps) {
         <div className="entry-label">
           {entry.label || entry.command || "untitled"}
         </div>
+        <input
+          type="checkbox"
+          className="entry-active-toggle"
+          title={entry.active ? "Deactivate entry" : "Activate entry"}
+          checked={entry.active}
+          onChange={(e) => {
+            e.stopPropagation();
+            props.onToggleActive();
+          }}
+          onClick={(e) => e.stopPropagation()}
+        />
         <button
           className="icon-btn"
           title="Duplicate entry"
@@ -1440,13 +1643,13 @@ function EntryCard(props: EntryCardProps) {
         )}
         <span
           className={`entry-status ${
-            running ? "on" : entry.halted ? "warn" : errored ? "err" : ""
+            running ? "on" : !entry.active ? "warn" : errored ? "err" : ""
           }`}
         >
           {running
             ? "running"
-            : entry.halted
-              ? "halted"
+            : !entry.active
+              ? "deactivated"
               : errored
                 ? "failed"
                 : "stopped"}
@@ -1701,6 +1904,7 @@ function MainApp() {
       errorReruns: number;
       rerunDelay: number;
       rerunBackoff: boolean;
+      active: boolean;
     },
     startNow: boolean,
   ) => {
@@ -1726,6 +1930,9 @@ function MainApp() {
     try {
       setError(null);
       await api.startEntry(id);
+      setEntries((prev) =>
+        prev.map((e) => (e.id === id ? { ...e, active: true } : e)),
+      );
     } catch (e) {
       setError(String(e));
     }
@@ -1754,6 +1961,16 @@ function MainApp() {
         setSelectedId((cur) => (cur === id ? (next[0]?.id ?? null) : cur));
         return next;
       });
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const toggleActive = async (entry: Entry) => {
+    const updated: Entry = { ...entry, active: !entry.active };
+    try {
+      await api.updateEntry(updated);
+      setEntries((prev) => prev.map((e) => (e.id === updated.id ? updated : e)));
     } catch (e) {
       setError(String(e));
     }
@@ -1942,6 +2159,7 @@ function MainApp() {
                   onSelect={() => setSelectedId(entry.id)}
                   onStart={() => start(entry.id)}
                   onStop={() => stop(entry.id)}
+                  onToggleActive={() => toggleActive(entry)}
                   onDuplicate={() => setForm({ mode: "add", prefill: entry })}
                   onEdit={() => setForm({ mode: "edit", entry })}
                   onRemove={() => remove(entry.id)}
@@ -2068,6 +2286,11 @@ function MainApp() {
                           <span className="alias-command-index">{i + 1}.</span>
                           <span className="alias-command">{c.command}</span>
                           {c.acceptsArgs && <span className="alias-args-badge">args</span>}
+                          {c.rule?.args?.length ? (
+                            <span className="alias-rule-badge" title={formatAliasRule(c.rule) ?? undefined}>
+                              {formatAliasRule(c.rule)}
+                            </span>
+                          ) : null}
                         </div>
                       ))}
                     </div>

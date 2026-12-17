@@ -627,6 +627,9 @@ async fn main() {
             loop {
                 std::thread::sleep(Duration::from_secs(15));
                 for entry in manager.entries() {
+                    if !entry.active {
+                        continue;
+                    }
                     let Some(stamp) = trigger::due_stamp(&entry) else {
                         continue;
                     };
