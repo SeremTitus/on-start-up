@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  AgentCliInfo,
   Alias,
   AliasPayload,
   Entry,
@@ -43,12 +44,36 @@ export const ensureServer = () => invoke<EnsureResult>("ensure_server");
 
 export const getState = () => req<ServerState>("/state");
 
+let agentClisCache: AgentCliInfo[] | null = null;
+const agentOptionsCache = new Map<string, { agent: string; models: string[]; efforts: string[] }>();
+
+export const getAgentClis = async (force = false) => {
+  if (!force && agentClisCache) return agentClisCache;
+  const res = await req<{ available: AgentCliInfo[] }>("/agent-clis");
+  agentClisCache = res.available;
+  return agentClisCache;
+};
+
+export const getAgentOptions = async (agent: string, force = false) => {
+  if (!force && agentOptionsCache.has(agent)) return agentOptionsCache.get(agent)!;
+  const res = await req<{ agent: string; models: string[]; efforts: string[] }>(`/agent-options?agent=${encodeURIComponent(agent)}`);
+  agentOptionsCache.set(agent, res);
+  return res;
+};
+
+export const clearAgentCliCache = () => {
+  agentClisCache = null;
+  agentOptionsCache.clear();
+};
+
 export const addEntry = (payload: EntryPayload) =>
   req<{ entry: Entry }>("/entries", "POST", payload).then((r) => r.entry);
 
 export const updateEntry = (entry: Entry) => req<unknown>("/entries", "PUT", { entry });
 
 export const removeEntry = (id: string) => req<unknown>("/entries/remove", "POST", { id });
+
+export const reorderEntries = (ids: string[]) => req<unknown>("/entries/reorder", "POST", { ids });
 
 export const startEntry = (id: string) => req<unknown>("/start", "POST", { id });
 
@@ -61,6 +86,12 @@ export const startAll = () =>
 export const stopAll = () => req<unknown>("/stop-all", "POST");
 
 export const clearLogs = (id: string) => req<unknown>("/logs/clear", "POST", { id });
+
+export const getSessions = (entryId: string) =>
+  req<{ sessions: import("./types").SessionRecord[] }>(`/sessions?entryId=${encodeURIComponent(entryId)}`).then((r) => r.sessions);
+
+export const getSessionLogs = (sessionId: string) =>
+  req<{ lines: import("./types").LogLine[] }>(`/session-logs?sessionId=${encodeURIComponent(sessionId)}`).then((r) => r.lines);
 
 export const addAlias = (payload: AliasPayload) =>
   req<{ alias: Alias }>("/aliases", "POST", payload).then((r) => r.alias);

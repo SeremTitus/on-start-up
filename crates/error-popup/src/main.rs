@@ -37,6 +37,39 @@ fn html_escape(s: &str) -> String {
     out
 }
 
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    // CSI: consume until final byte @-~
+                    while let Some(nc) = chars.next() {
+                        if ('@'..='~').contains(&nc) { break; }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    // OSC: consume until BEL or ST (ESC \)
+                    while let Some(nc) = chars.next() {
+                        if nc == '\u{07}' { break; }
+                        if nc == '\u{1b}' {
+                            if chars.peek().copied() == Some('\\') { chars.next(); }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn js_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -62,15 +95,17 @@ fn build_html(p: &Payload) -> String {
         .map(|c| c.to_string())
         .unwrap_or_else(|| "?".into());
     let name_html = html_escape(&p.name);
-    let lines_html = if p.lines.trim().is_empty() {
+    let clean_lines = strip_ansi(&p.lines);
+    let lines_html = if clean_lines.trim().is_empty() {
         String::new()
     } else {
         format!(
-            r#"<pre class="out">{}</pre>"#,
-            html_escape(p.lines.trim_end())
+            r#"<pre class="out" id="out">{}</pre>"#,
+            html_escape(clean_lines.trim_end())
         )
     };
     let base = format!("http://127.0.0.1:{}", p.port);
+    let lines_js = js_string(&clean_lines.trim_end().to_string());
     format!(
         r##"<!doctype html>
 <html lang="en">
@@ -117,6 +152,7 @@ fn build_html(p: &Payload) -> String {
     {lines_html}
     <div id="msg" class="msg"></div>
     <div class="actions">
+      <button id="copy" class="btn" type="button">Copy</button>
       <button id="close" class="btn" type="button">Close</button>
       <button id="stop" class="btn" type="button">Stop future runs</button>
       <button id="rerun" class="btn primary" type="button">Rerun</button>
@@ -126,6 +162,7 @@ fn build_html(p: &Payload) -> String {
 (function() {{
   const ID = {id_js};
   const BASE = {base_js};
+  const LINES = {lines_js};
   const msg = document.getElementById('msg');
   const setMsg = (t, bad) => {{ msg.textContent = t || ''; msg.className = 'msg' + (bad ? ' err' : ''); }};
   const closeWin = () => {{
@@ -138,6 +175,15 @@ fn build_html(p: &Payload) -> String {
     }} catch(e) {{}}
   }};
   document.getElementById('close').onclick = closeWin;
+  document.getElementById('copy').onclick = async () => {{
+    try {{
+      await navigator.clipboard.writeText(LINES || '');
+      setMsg('Copied.');
+      setTimeout(() => setMsg(''), 1200);
+    }} catch(e) {{
+      setMsg('Copy failed: ' + (e && e.message ? e.message : e), true);
+    }}
+  }};
   document.getElementById('rerun').onclick = async () => {{
     try {{
       setMsg('Starting...');
@@ -187,6 +233,7 @@ fn build_html(p: &Payload) -> String {
         lines_html = lines_html,
         id_js = js_string(&p.id),
         base_js = js_string(&base),
+        lines_js = lines_js,
     )
 }
 

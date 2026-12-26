@@ -10,8 +10,21 @@ pub enum Trigger {
     Once { date: String, time: String },
     /// Every day at `time`.
     Daily { time: String },
+    /// Every interval (timer).
+    Interval {
+        #[serde(default)]
+        days: u32,
+        #[serde(default)]
+        hours: u32,
+        #[serde(default)]
+        minutes: u32,
+        #[serde(default)]
+        seconds: u32,
+    },
     /// On the given weekdays (0 = Monday … 6 = Sunday) at `time`.
     Weekly { days: Vec<u8>, time: String },
+    /// Linux cron expression (5-field: min hour day month weekday).
+    Cron { expr: String },
 }
 
 impl Default for Trigger {
@@ -84,6 +97,15 @@ pub enum ErrorPolicy {
     Rerun,
 }
 
+/// How an entry is executed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum RunMode {
+    #[default]
+    Command,
+    AgentPrompt,
+}
+
 /// One managed process: where to run it and what to run.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -122,6 +144,30 @@ pub struct Entry {
     /// Stamp of the last scheduled instant that fired; prevents double runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_fired: Option<String>,
+    /// How this entry runs (missing means command for backward compatibility).
+    #[serde(default)]
+    pub run_mode: RunMode,
+    /// Agent CLI id when run_mode is AgentPrompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_cli: Option<String>,
+    /// Optional model name/id passed to the agent CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_model: Option<String>,
+    /// Optional effort level passed to the agent CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_effort: Option<String>,
+    /// Prompt text when run_mode is AgentPrompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_prompt: Option<String>,
+    /// Optional shell command to run before the main action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_command: Option<String>,
+    /// Optional shell command to run after the main action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_command: Option<String>,
+    /// For agentPrompt mode: if selected model is unavailable/depleted, retry once with another available model.
+    #[serde(default)]
+    pub auto_switch_model: bool,
 }
 
 fn infinite() -> i32 {
@@ -136,10 +182,18 @@ impl Entry {
     pub fn display_name(&self) -> String {
         let label = self.label.trim();
         if !label.is_empty() {
-            label.to_string()
-        } else {
-            self.command.trim().to_string()
+            return label.to_string();
         }
+        if self.run_mode == RunMode::AgentPrompt {
+            let agent = self.agent_cli.as_deref().unwrap_or("agent");
+            let prompt = self.agent_prompt.as_deref().unwrap_or("").trim();
+            if prompt.is_empty() {
+                return format!("{} prompt", agent);
+            }
+            let short: String = prompt.chars().take(40).collect();
+            return format!("{}: {}", agent, short);
+        }
+        self.command.trim().to_string()
     }
 }
 
@@ -154,6 +208,30 @@ pub struct LogLine {
     pub text: String,
     /// Unix timestamp in milliseconds.
     pub ts: u64,
+}
+
+/// A single run/session of an entry.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRecord {
+    pub id: String,
+    pub entry_id: String,
+    pub started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_cli: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_session_id: Option<String>,
 }
 
 /// When a command step should run based on passed CLI args.
@@ -297,4 +375,6 @@ pub struct Persisted {
     pub entries: Vec<Entry>,
     #[serde(default)]
     pub aliases: Vec<Alias>,
+    #[serde(default)]
+    pub sessions: Vec<SessionRecord>,
 }

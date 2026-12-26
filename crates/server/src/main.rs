@@ -84,6 +84,212 @@ async fn ping() -> Json<Value> {
     Json(json!({ "ok": true }))
 }
 
+#[derive(serde::Serialize, Clone)]
+struct AgentCliInfo {
+    id: String,
+    label: String,
+    command: String,
+}
+
+static AGENT_CLI_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<Vec<AgentCliInfo>>>> = std::sync::OnceLock::new();
+static AGENT_OPTIONS_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (Vec<String>, Vec<String>)>>> = std::sync::OnceLock::new();
+
+fn detect_agent_clis_uncached() -> Vec<AgentCliInfo> {
+    // Expanded list inspired by Orca's supported agents (common CLI names)
+    let candidates = [
+        ("opencode", "OpenCode", "opencode"),
+        ("opencode2", "OpenCode 2", "opencode2"),
+        ("claude", "Claude Code", "claude"),
+        ("codex", "Codex", "codex"),
+        ("grok", "Grok", "grok"),
+        ("cursor-agent", "Cursor Agent", "cursor-agent"),
+        ("cursor", "Cursor", "cursor"),
+        ("copilot", "GitHub Copilot CLI", "copilot"),
+        ("gh", "GitHub CLI (copilot)", "gh"),
+        ("gemini", "Gemini CLI", "gemini"),
+        ("aider", "Aider", "aider"),
+        ("amp", "Amp", "amp"),
+    ];
+    let mut out = Vec::new();
+    for (id, label, cmd) in candidates {
+        if which_on_path(cmd) {
+            out.push(AgentCliInfo {
+                id: id.to_string(),
+                label: label.to_string(),
+                command: cmd.to_string(),
+            });
+        }
+    }
+    out
+}
+
+fn detect_agent_clis() -> Vec<AgentCliInfo> {
+    let cell = AGENT_CLI_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cell.lock() {
+        if let Some(v) = guard.as_ref() {
+            return v.clone();
+        }
+    }
+    let fresh = detect_agent_clis_uncached();
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some(fresh.clone());
+    }
+    fresh
+}
+
+async fn get_agent_clis() -> Json<Value> {
+    Json(json!({ "available": detect_agent_clis() }))
+}
+
+fn command_output_silent(program: &str, args: &[&str]) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // Use cmd /C so npm-installed .cmd/.bat shims resolve on Windows.
+        let mut full = String::new();
+        full.push_str(program);
+        for a in args {
+            full.push(' ');
+            // simple quoting for args that may contain spaces
+            if a.contains(' ') {
+                full.push('"');
+                full.push_str(&a.replace('"', "\\\""));
+                full.push('"');
+            } else {
+                full.push_str(a);
+            }
+        }
+        let out = std::process::Command::new("cmd")
+            .args(["/C", &full])
+            .stdin(Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        return Some(String::from_utf8_lossy(&out.stdout).to_string());
+    }
+    #[cfg(not(windows))]
+    {
+        let out = std::process::Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+}
+
+fn which_on_path(cmd: &str) -> bool {
+    let Some(path_os) = std::env::var_os("PATH") else { return false; };
+    let exts: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD;.PS1".to_string())
+            .split(';')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .collect()
+    } else {
+        vec![String::new()]
+    };
+    for dir in std::env::split_paths(&path_os) {
+        if cfg!(windows) {
+            // also check exact name (in case PATHEXT missing it)
+            if dir.join(cmd).is_file() { return true; }
+            for ext in &exts {
+                let name = if cmd.to_ascii_lowercase().ends_with(&ext.to_ascii_lowercase()) {
+                    cmd.to_string()
+                } else {
+                    format!("{}{}", cmd, ext)
+                };
+                if dir.join(name).is_file() { return true; }
+            }
+        } else {
+            let p = dir.join(cmd);
+            if p.is_file() { return true; }
+        }
+    }
+    false
+}
+
+fn fetch_models_for_agent(agent: &str) -> Vec<String> {
+    // Best-effort model discovery. Tries real CLI commands first, then falls back.
+    let try_commands: Vec<(&str, Vec<&str>)> = match agent {
+        "opencode" | "opencode2" => vec![(agent, vec!["models"])],
+        "claude" => vec![("claude", vec!["models"])],
+        "codex" => vec![("codex", vec!["models"])],
+        "gemini" => vec![("gemini", vec!["models"])],
+        "aider" => vec![("aider", vec!["--list-models"])],
+        _ => vec![],
+    };
+    for (prog, args) in try_commands {
+        if let Some(out) = command_output_silent(prog, &args) {
+            let mut models: Vec<String> = out
+                .lines()
+                .map(|l| l.trim().trim_start_matches('-').trim().to_string())
+                .filter(|l| !l.is_empty() && l.len() < 120 && !l.to_lowercase().starts_with("usage") && !l.to_lowercase().contains("available models"))
+                .take(40)
+                .collect();
+            models.dedup();
+            if !models.is_empty() {
+                return models;
+            }
+        }
+    }
+    match agent {
+        "opencode" | "opencode2" => vec!["default".into()],
+        "claude" => vec!["default".into(), "sonnet".into(), "opus".into(), "haiku".into()],
+        "codex" => vec!["default".into(), "o3".into(), "o4-mini".into(), "gpt-4.1".into()],
+        "grok" => vec!["grok-3".into(), "grok-4".into()],
+        "gemini" => vec!["gemini-2.5-pro".into(), "gemini-2.5-flash".into()],
+        "cursor-agent" | "cursor" => vec!["auto".into()],
+        "copilot" => vec!["gpt-4o".into(), "claude-sonnet-4".into()],
+        "aider" => vec!["default".into()],
+        "amp" => vec!["default".into()],
+        _ => vec!["default".into()],
+    }
+}
+
+fn efforts_for_agent(agent: &str) -> Vec<String> {
+    // "Real effort if any": only expose effort levels where the CLI supports them.
+    match agent {
+        "claude" => vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+        "codex" => vec!["low".into(), "medium".into(), "high".into()],
+        "opencode" | "opencode2" => vec!["default".into()],
+        _ => vec!["default".into()],
+    }
+}
+
+#[derive(Deserialize)]
+struct AgentQuery {
+    agent: String,
+}
+
+async fn get_agent_options(axum::extract::Query(q): axum::extract::Query<AgentQuery>) -> Json<Value> {
+    let agent = q.agent.trim().to_string();
+    let cache = AGENT_OPTIONS_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some((models, efforts)) = map.get(&agent) {
+            return Json(json!({ "agent": agent, "models": models, "efforts": efforts }));
+        }
+    }
+    let models = fetch_models_for_agent(&agent);
+    let efforts = efforts_for_agent(&agent);
+    if let Ok(mut map) = cache.lock() {
+        map.insert(agent.clone(), (models.clone(), efforts.clone()));
+    }
+    Json(json!({ "agent": agent, "models": models, "efforts": efforts }))
+}
+
 async fn get_state(State(app): State<App>) -> Json<Value> {
     Json(json!({
         "entries": app.manager.entries(),
@@ -110,6 +316,18 @@ async fn update_entry(State(app): State<App>, Json(body): Json<UpdateEntryBody>)
 async fn remove_entry(State(app): State<App>, Json(body): Json<IdBody>) -> ApiResult {
     app.manager
         .remove_entry(&body.id)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ReorderBody {
+    ids: Vec<String>,
+}
+
+async fn reorder_entries(State(app): State<App>, Json(body): Json<ReorderBody>) -> ApiResult {
+    app.manager
+        .reorder_entries(body.ids)
         .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -141,6 +359,110 @@ async fn stop_all(State(app): State<App>) -> Json<Value> {
 async fn clear_logs(State(app): State<App>, Json(body): Json<IdBody>) -> Json<Value> {
     app.manager.clear_logs(&body.id);
     Json(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct EntryQuery {
+    #[serde(rename = "entryId")]
+    entry_id: String,
+}
+
+async fn get_sessions(State(app): State<App>, axum::extract::Query(q): axum::extract::Query<EntryQuery>) -> Json<Value> {
+    Json(json!({ "sessions": app.manager.sessions_for(&q.entry_id) }))
+}
+
+#[derive(Deserialize)]
+struct SessionQuery {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+}
+
+fn resolve_opencode_provider_session_id(bin: &str, name: &str, started_at: u64) -> Option<String> {
+    let out = command_output_silent(bin, &["session", "list", "--format", "json", "-n", "20"])?;
+    let v: serde_json::Value = serde_json::from_str(&out).ok()?;
+    let arr = v.as_array()?;
+    let mut best: Option<(i64, String)> = None;
+    for item in arr {
+        let id = item.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let title = item.get("title").and_then(|x| x.as_str()).unwrap_or("");
+        let created = item.get("created").and_then(|x| x.as_i64()).unwrap_or(0);
+        if id.is_empty() { continue; }
+        // match by title prefix or close creation time
+        let title_match = title.starts_with("on-start-up:") && (name.contains(title.trim_start_matches("on-start-up:").trim()) || title.contains(&name.chars().take(20).collect::<String>()));
+        let time_match = (created - started_at as i64).abs() < 120_000; // within 2 min
+        if title_match || time_match {
+            let score = if title_match { 100 } else { 0 } - ((created - started_at as i64).abs() / 1000) as i64;
+            if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
+                best = Some((score, id));
+            }
+        }
+    }
+    best.map(|b| b.1)
+}
+
+fn opencode_session_messages(bin: &str, provider_session_id: &str) -> Vec<on_start_up_core::model::LogLine> {
+    let out = match command_output_silent(bin, &["session", "export", provider_session_id]) {
+        Some(o) => o,
+        None => return vec![],
+    };
+    let v: serde_json::Value = match serde_json::from_str(&out) { Ok(v) => v, Err(_) => return vec![] };
+    let msgs = v.get("messages").and_then(|m| m.as_array()).cloned().unwrap_or_default();
+    let mut lines = Vec::new();
+    let mut seq = 1u64;
+    for m in msgs {
+        let typ = m.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        let text = m.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
+        if text.is_empty() { continue; }
+        // skip synthetic system updates
+        if typ == "synthetic" { continue; }
+        let role = match typ {
+            "user" => "user",
+            "assistant" => "assistant",
+            _ => typ,
+        };
+        // split into lines for display
+        for (i, part) in text.lines().enumerate() {
+            lines.push(on_start_up_core::model::LogLine {
+                seq,
+                stream: if i == 0 { role.to_string() } else { "text".to_string() },
+                text: part.to_string(),
+                ts: m.get("time").and_then(|t| t.get("created")).and_then(|x| x.as_u64()).unwrap_or(0),
+            });
+            seq += 1;
+        }
+        // add blank separator
+        lines.push(on_start_up_core::model::LogLine { seq, stream: "sys".to_string(), text: "".to_string(), ts: 0 });
+        seq += 1;
+    }
+    lines
+}
+
+async fn get_session_logs(State(app): State<App>, axum::extract::Query(q): axum::extract::Query<SessionQuery>) -> Json<Value> {
+    // Agent CLI sessions: chats come from the agent CLI, not stored console logs.
+    let session = app.manager.sessions_for_entry_session(&q.session_id);
+    if let Some(s) = session {
+        if s.agent_cli.as_deref() == Some("opencode") || s.agent_cli.as_deref() == Some("opencode2") {
+            let bin = s.agent_cli.as_deref().unwrap_or("opencode");
+            let mut provider_id = s.provider_session_id.clone();
+            if provider_id.is_none() {
+                provider_id = resolve_opencode_provider_session_id(bin, &s.name, s.started_at);
+                if let Some(pid) = provider_id.clone() {
+                    app.manager.set_provider_session_id(&q.session_id, &pid);
+                }
+            }
+            if let Some(pid) = provider_id {
+                let lines = opencode_session_messages(bin, &pid);
+                return Json(json!({ "lines": lines, "source": "agent-cli" }));
+            }
+            return Json(json!({ "lines": Vec::<on_start_up_core::model::LogLine>::new(), "source": "agent-cli", "error": "Provider session not found yet" }));
+        }
+        // Other agent CLIs: no console-log fallback (provider chat integration TBD)
+        if s.agent_cli.is_some() {
+            return Json(json!({ "lines": Vec::<on_start_up_core::model::LogLine>::new(), "source": "agent-cli", "error": "Agent chat fetch not implemented for this CLI yet" }));
+        }
+    }
+    // Non-agent entries: no session chat from console logs.
+    Json(json!({ "lines": Vec::<on_start_up_core::model::LogLine>::new(), "source": "none" }))
 }
 
 async fn add_alias(State(app): State<App>, Json(alias): Json<Alias>) -> ApiResult {
@@ -655,9 +977,12 @@ async fn main() {
 
     let router = Router::new()
         .route("/api/ping", get(ping))
+        .route("/api/agent-clis", get(get_agent_clis))
+        .route("/api/agent-options", get(get_agent_options))
         .route("/api/state", get(get_state))
         .route("/api/entries", post(add_entry).put(update_entry))
         .route("/api/entries/remove", post(remove_entry))
+        .route("/api/entries/reorder", post(reorder_entries))
         .route("/api/aliases", post(add_alias).put(update_alias))
         .route("/api/aliases/remove", post(remove_alias))
         .route("/api/start", post(start))
@@ -665,6 +990,8 @@ async fn main() {
         .route("/api/start-all", post(start_all))
         .route("/api/stop-all", post(stop_all))
         .route("/api/logs/clear", post(clear_logs))
+        .route("/api/sessions", get(get_sessions))
+        .route("/api/session-logs", get(get_session_logs))
         .route("/api/settings", post(set_settings))
         .route("/api/shutdown", post(shutdown))
         .route("/api/events", get(events))

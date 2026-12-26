@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { PointerEvent as ReactPointerEvent } from "react";
 import * as api from "./api";
 import type {
   Alias,
@@ -10,6 +11,7 @@ import type {
   ErrorPolicy,
   LogLine,
   ServerState,
+  SessionRecord,
   Settings,
   StreamEvent,
   Trigger,
@@ -37,10 +39,20 @@ function triggerLabel(t: Trigger): string {
       return "on start up";
     case "daily":
       return `every day ${t.time}`;
+    case "interval": {
+      const parts: string[] = [];
+      if (t.days) parts.push(`${t.days}d`);
+      if (t.hours) parts.push(`${t.hours}h`);
+      if (t.minutes) parts.push(`${t.minutes}m`);
+      if (t.seconds) parts.push(`${t.seconds}s`);
+      return `every ${parts.join(" ") || "0s"}`;
+    }
     case "weekly":
       return `${t.days.map((d) => DAY_NAMES[d] ?? "?").join(", ")} ${t.time}`;
     case "once":
       return `${t.date} ${t.time}`;
+    case "cron":
+      return `cron: ${t.expr}`;
   }
 }
 
@@ -48,6 +60,32 @@ function policyLabel(p: ErrorPolicy): string {
   if (p === "stopRuns") return "On error: stop future runs";
   if (p === "rerun") return "On error: rerun";
   return "On error: default";
+}
+
+function entryDisplayName(entry: Entry): string {
+  const label = entry.label.trim();
+  if (label) return label;
+  if (entry.runMode === "agentPrompt") {
+    const agent = entry.agentCli || "agent";
+    const prompt = (entry.agentPrompt || "").trim();
+    if (!prompt) return `${agent} prompt`;
+    const short = prompt.length > 42 ? prompt.slice(0, 42) + "…" : prompt;
+    return `${agent}: ${short}`;
+  }
+  return entry.command.trim() || "untitled";
+}
+
+function entrySubtitle(entry: Entry): string {
+  if (entry.runMode === "agentPrompt") {
+    const parts = [entry.agentCli, entry.agentModel, entry.agentEffort].filter(Boolean);
+    return parts.join(" · ");
+  }
+  return entry.command;
+}
+
+function stripAnsi(s: string): string {
+  // Remove common ANSI escape sequences (colors/cursor controls) for clean UI display.
+  return s.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, "").replace(/\x1B\][^\x07]*(?:\x07|\x1B\\)/g, "");
 }
 
 type PopupData = {
@@ -73,6 +111,7 @@ function ErrorPopupView() {
   const [data, setData] = useState<PopupData>(initial);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     (async () => {
@@ -150,12 +189,26 @@ function ErrorPopupView() {
           <span className="error-modal-code">exit code {data.exitCode ?? "?"}</span>
         </div>
         {data.lines.length > 0 && (
-          <pre className="error-modal-out">{data.lines.join("\n")}</pre>
+          <pre className="error-modal-out">{data.lines.map(stripAnsi).join("\n")}</pre>
         )}
         {err && <div className="error-bar">⚠ {err}</div>}
         <div className="modal-actions">
           <span />
           <div className="modal-actions-right">
+            <button
+              type="button"
+              className="btn"
+              disabled={!data.lines.length}
+              onClick={() => {
+                const text = data.lines.map(stripAnsi).join("\n");
+                void navigator.clipboard.writeText(text).then(() => {
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 1200);
+                }).catch(() => {});
+              }}
+            >
+              {copied ? "Copied ✓" : "Copy"}
+            </button>
             <button type="button" className="btn" onClick={close} disabled={busy}>
               Close
             </button>
@@ -559,6 +612,14 @@ interface EntryFormProps {
       rerunDelay: number;
       rerunBackoff: boolean;
       active: boolean;
+      runMode?: "command" | "agentPrompt";
+      agentCli?: string;
+      agentModel?: string;
+      agentEffort?: string;
+      agentPrompt?: string;
+      preCommand?: string;
+      postCommand?: string;
+      autoSwitchModel?: boolean;
     },
     startNow: boolean,
   ) => void;
@@ -569,6 +630,17 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
   const [label, setLabel] = useState(entry?.label ?? "");
   const [dir, setDir] = useState(entry?.dir ?? "");
   const [command, setCommand] = useState(entry?.command ?? "");
+  const [runMode, setRunMode] = useState<"command" | "agentPrompt">(entry?.runMode ?? "command");
+  const [agentCli, setAgentCli] = useState(entry?.agentCli ?? "");
+  const [agentModel, setAgentModel] = useState(entry?.agentModel ?? "");
+  const [agentEffort, setAgentEffort] = useState(entry?.agentEffort ?? "");
+  const [agentPrompt, setAgentPrompt] = useState(entry?.agentPrompt ?? "");
+  const [preCommand, setPreCommand] = useState(entry?.preCommand ?? "");
+  const [postCommand, setPostCommand] = useState(entry?.postCommand ?? "");
+  const [autoSwitchModel, setAutoSwitchModel] = useState(entry?.autoSwitchModel ?? false);
+  const [agentClis, setAgentClis] = useState<{ id: string; label: string }[]>([]);
+  const [agentModels, setAgentModels] = useState<string[]>([]);
+  const [agentEfforts, setAgentEfforts] = useState<string[]>([]);
   const [startNow, setStartNow] = useState(true);
   const [active] = useState(entry?.active ?? true);
   const firstField = useRef<HTMLInputElement>(null);
@@ -578,18 +650,35 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
   const [mode, setMode] = useState<"startup" | "schedule">(
     initial && initial.kind !== "startup" ? "schedule" : "startup",
   );
-  const [freq, setFreq] = useState<"once" | "daily" | "weekly">(
-    initial && initial.kind !== "startup" ? initial.kind : "daily",
+  const [freq, setFreq] = useState<"once" | "daily" | "weekly" | "cron" | "interval">(
+    initial && initial.kind !== "startup" ? (initial.kind as any) : "daily",
   );
   const [date, setDate] = useState(
     initial?.kind === "once" ? initial.date : new Date().toISOString().slice(0, 10),
   );
   const [time, setTime] = useState(
-    initial && "time" in initial ? initial.time : "09:00",
+    initial && "time" in initial ? (initial as any).time : "09:00",
   );
   const [days, setDays] = useState<number[]>(
     initial?.kind === "weekly" ? initial.days : [0, 2, 4],
   );
+  const [cronExpr, setCronExpr] = useState<string>(
+    initial?.kind === "cron" ? initial.expr : "*/5 * * * *",
+  );
+  const [intervalDays, setIntervalDays] = useState<number>(initial?.kind === "interval" ? ((initial as any).days ?? 0) : 0);
+  const [intervalHours, setIntervalHours] = useState<number>(initial?.kind === "interval" ? ((initial as any).hours ?? 0) : 0);
+  const [intervalMinutes, setIntervalMinutes] = useState<number>(initial?.kind === "interval" ? ((initial as any).minutes ?? 5) : 5);
+  const [intervalSeconds, setIntervalSeconds] = useState<number>(initial?.kind === "interval" ? ((initial as any).seconds ?? 0) : 0);
+  const cronParts = (() => {
+    const p = cronExpr.trim().split(/\s+/);
+    return p.length === 5 ? p : ["*", "*", "*", "*", "*"];
+  })();
+  const setCronPart = (i: number, v: string) => {
+    const p = [...cronParts];
+    p[i] = v;
+    setCronExpr(p.join(" "));
+  };
+  const [openCronField, setOpenCronField] = useState<number | null>(null);
 
   // --- tone (alerts) ---
   const [alertStart, setAlertStart] = useState(entry?.alerts.start ?? false);
@@ -725,6 +814,18 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
 
   const buildTrigger = (): Trigger | null => {
     if (mode === "startup") return { kind: "startup" };
+    if (freq === "cron") {
+      const expr = cronExpr.trim();
+      return expr ? { kind: "cron", expr } : null;
+    }
+    if (freq === "interval") {
+      const d = Math.max(0, Math.floor(Number(intervalDays) || 0));
+      const h = Math.max(0, Math.floor(Number(intervalHours) || 0));
+      const m = Math.max(0, Math.floor(Number(intervalMinutes) || 0));
+      const s = Math.max(0, Math.floor(Number(intervalSeconds) || 0));
+      if (d + h + m + s <= 0) return null;
+      return { kind: "interval", days: d, hours: h, minutes: m, seconds: s };
+    }
     if (!time) return null;
     if (freq === "once") return date ? { kind: "once", date, time } : null;
     if (freq === "daily") return { kind: "daily", time };
@@ -741,6 +842,53 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
     firstField.current?.focus();
     return () => window.removeEventListener("keydown", onKey);
   }, [onCancel]);
+
+  const [agentClisLoaded, setAgentClisLoaded] = useState(false);
+  const [agentOptionsLoaded, setAgentOptionsLoaded] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    api.getAgentClis().then((list) => {
+      if (cancelled) return;
+      setAgentClis(list);
+      setAgentClisLoaded(true);
+    }).catch(() => {
+      if (cancelled) return;
+      // Keep UI usable with saved values; detection can be refreshed later.
+      setAgentClis([]);
+      setAgentClisLoaded(true);
+    });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (!agentCli) {
+      setAgentModels([]);
+      setAgentEfforts([]);
+      setAgentOptionsLoaded(false);
+      return;
+    }
+    let cancelled = false;
+    setAgentOptionsLoaded(false);
+    api.getAgentOptions(agentCli).then((res) => {
+      if (cancelled) return;
+      const models = res.models?.length ? res.models : ["default"];
+      const efforts = res.efforts?.length ? res.efforts : ["default"];
+      setAgentModels(models);
+      setAgentEfforts(efforts);
+      // Preserve saved values even if not in detected list.
+      setAgentModel((prev) => prev || (entry?.agentCli === agentCli ? (entry?.agentModel ?? "") : ""));
+      setAgentEffort((prev) => prev || (entry?.agentCli === agentCli ? (entry?.agentEffort ?? "") : ""));
+      setAgentOptionsLoaded(true);
+    }).catch(() => {
+      if (cancelled) return;
+      setAgentModels(agentModel ? [agentModel] : ["default"]);
+      setAgentEfforts(agentEffort ? [agentEffort] : ["default"]);
+      setAgentOptionsLoaded(true);
+    });
+    return () => { cancelled = true; };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agentCli]);
 
   const browse = async () => {
     const picked = await api.browseDirectory(dir || undefined);
@@ -759,12 +907,17 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
         onSubmit={(e) => {
           e.preventDefault();
           const trigger = buildTrigger();
-          if (!command.trim() || !trigger) return;
+          if (!trigger) return;
+          if (runMode === "command") {
+            if (!command.trim()) return;
+          } else {
+            if (!agentCli || !agentModel || !agentEffort || !agentPrompt.trim()) return;
+          }
           onSubmit(
             {
               label,
               dir,
-              command,
+              command: runMode === "command" ? command : "",
               trigger,
               alerts: {
                 start: alertStart,
@@ -780,6 +933,14 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
               rerunDelay,
               rerunBackoff,
               active,
+              runMode,
+              agentCli: runMode === "agentPrompt" ? agentCli : undefined,
+              agentModel: runMode === "agentPrompt" ? agentModel : undefined,
+              agentEffort: runMode === "agentPrompt" ? agentEffort : undefined,
+              agentPrompt: runMode === "agentPrompt" ? agentPrompt : undefined,
+              preCommand: runMode === "agentPrompt" ? (preCommand.trim() || undefined) : undefined,
+              postCommand: runMode === "agentPrompt" ? (postCommand.trim() || undefined) : undefined,
+              autoSwitchModel: runMode === "agentPrompt" ? autoSwitchModel : undefined,
             },
             entry ? false : startNow,
           );
@@ -814,15 +975,144 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
           </div>
         </label>
 
-        <label className="modal-field">
-          <span>Command</span>
-          <input
-            className="mono"
-            value={command}
-            onChange={(e) => setCommand(e.target.value)}
-            placeholder="e.g. npm run dev"
-          />
-        </label>
+        <div className="modal-field">
+          <span>Run mode</span>
+          <div className="segmented cols-2" role="tablist" aria-label="Run mode" style={{ maxWidth: 320 }}>
+            <div
+              className="segmented-pill"
+              style={{ transform: `translateX(${runMode === "command" ? 0 : 100}%)` }}
+            />
+            {(["command", "agentPrompt"] as const).map((key) => (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={runMode === key}
+                className={`segment ${runMode === key ? "on" : ""}`}
+                onClick={() => setRunMode(key)}
+              >
+                {key === "command" ? "Command" : "Prompt"}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {runMode === "command" ? (
+          <label className="modal-field">
+            <span>Command</span>
+            <input
+              className="mono"
+              value={command}
+              onChange={(e) => setCommand(e.target.value)}
+              placeholder="e.g. npm run dev"
+            />
+          </label>
+        ) : (
+          <>
+            <div className="modal-field">
+              <span>Agent</span>
+              <select
+                className="mono"
+                value={agentCli}
+                onChange={(e) => {
+                  setAgentCli(e.target.value);
+                  setAgentModel("");
+                  setAgentEffort("");
+                }}
+                required
+              >
+                <option value="">{agentClisLoaded ? "Select agent…" : "Loading agents…"}</option>
+                {agentCli && !agentClis.some((a) => a.id === agentCli) && (
+                  <option value={agentCli}>{agentCli} (not detected)</option>
+                )}
+                {agentClis.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.label}
+                  </option>
+                ))}
+              </select>
+              {agentClisLoaded && agentCli && !agentClis.some((a) => a.id === agentCli) && (
+                <span style={{ fontSize: 12, color: "var(--red, #ff6b6b)" }}>
+                  Selected agent CLI was not detected on PATH.
+                </span>
+              )}
+              {agentClisLoaded && agentClis.length === 0 && !agentCli && (
+                <span style={{ fontSize: 12, opacity: 0.8 }}>
+                  No supported agent CLIs detected on PATH.
+                </span>
+              )}
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+              <label className="modal-field">
+                <span>Model</span>
+                <select className="mono" value={agentModel} onChange={(e) => setAgentModel(e.target.value)} required disabled={!agentCli}>
+                  <option value="">{!agentCli ? "Select agent first" : (agentOptionsLoaded ? "Select model…" : "Loading models…")}</option>
+                  {agentModel && !agentModels.includes(agentModel) && <option value={agentModel}>{agentModel} (not detected)</option>}
+                  {agentModels.map((m) => (
+                    <option key={m} value={m}>{m}</option>
+                  ))}
+                </select>
+                {agentOptionsLoaded && agentModel && !agentModels.includes(agentModel) && (
+                  <span style={{ fontSize: 11, color: "var(--red, #ff6b6b)" }}>Saved model not in detected list.</span>
+                )}
+              </label>
+              <label className="modal-field">
+                <span>Effort</span>
+                <select className="mono" value={agentEffort} onChange={(e) => setAgentEffort(e.target.value)} required disabled={!agentCli}>
+                  <option value="">{!agentCli ? "Select agent first" : (agentOptionsLoaded ? "Select effort…" : "Loading efforts…")}</option>
+                  {agentEffort && !agentEfforts.includes(agentEffort) && <option value={agentEffort}>{agentEffort} (not detected)</option>}
+                  {agentEfforts.map((ef) => (
+                    <option key={ef} value={ef}>{ef}</option>
+                  ))}
+                </select>
+                {agentOptionsLoaded && agentEffort && !agentEfforts.includes(agentEffort) && (
+                  <span style={{ fontSize: 11, color: "var(--red, #ff6b6b)" }}>Saved effort not in detected list.</span>
+                )}
+              </label>
+            </div>
+            <label className="modal-field">
+              <span>Prompt</span>
+              <textarea
+                className="mono"
+                value={agentPrompt}
+                onChange={(e) => setAgentPrompt(e.target.value)}
+                placeholder="Enter the prompt for the agent…"
+                rows={4}
+                required
+              />
+            </label>
+            <label
+              className="check"
+              style={{ marginTop: -2 }}
+              title="If the selected model is unavailable or depleted, retry once with an available/default model. Next run tries the selected model first."
+            >
+              <input
+                type="checkbox"
+                checked={autoSwitchModel}
+                onChange={(e) => setAutoSwitchModel(e.target.checked)}
+              />
+              Auto-switch model on failure
+            </label>
+            <label className="modal-field">
+              <span>Pre-command (optional)</span>
+              <input
+                className="mono"
+                value={preCommand}
+                onChange={(e) => setPreCommand(e.target.value)}
+                placeholder="e.g. echo starting"
+              />
+            </label>
+            <label className="modal-field">
+              <span>Post-command (optional)</span>
+              <input
+                className="mono"
+                value={postCommand}
+                onChange={(e) => setPostCommand(e.target.value)}
+                placeholder="e.g. echo done"
+              />
+            </label>
+          </>
+        )}
 
         <fieldset className="trigger-box">
           <legend>Run</legend>
@@ -851,11 +1141,13 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
             <div className="trigger-sched">
               <select
                 value={freq}
-                onChange={(e) => setFreq(e.target.value as "once" | "daily" | "weekly")}
+                onChange={(e) => setFreq(e.target.value as "once" | "daily" | "weekly" | "cron" | "interval")}
               >
                 <option value="once">Once</option>
                 <option value="daily">Every day</option>
+                <option value="interval">Every X…</option>
                 <option value="weekly">On selected days</option>
+                <option value="cron">Custom cron</option>
               </select>
 
               {freq === "once" && (
@@ -869,6 +1161,30 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
                 <div className="trigger-row">
                   <span className="muted">at</span>
                   <TimePicker value={time} onChange={setTime} />
+                </div>
+              )}
+
+              {freq === "interval" && (
+                <div className="interval-spinners">
+                  {[
+                    { label: "Days", value: intervalDays, set: setIntervalDays },
+                    { label: "Hours", value: intervalHours, set: setIntervalHours, max: 23 },
+                    { label: "Minutes", value: intervalMinutes, set: setIntervalMinutes, max: 59 },
+                    { label: "Seconds", value: intervalSeconds, set: setIntervalSeconds, max: 59 },
+                  ].map((f) => (
+                    <label key={f.label} className="interval-spinner">
+                      <span>{f.label}</span>
+                      <input
+                        className="mono"
+                        type="number"
+                        min={0}
+                        max={f.max}
+                        step={1}
+                        value={f.value}
+                        onChange={(e) => f.set(Math.max(0, Math.floor(Number(e.target.value) || 0)))}
+                      />
+                    </label>
+                  ))}
                 </div>
               )}
 
@@ -895,6 +1211,130 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
                   </div>
                   <span className="muted">at</span>
                   <TimePicker value={time} onChange={setTime} />
+                </div>
+              )}
+
+              {freq === "cron" && (
+                <div className="trigger-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}>
+                  <label className="modal-field" style={{ margin: 0 }}>
+                    <span>Common settings</span>
+                    <select
+                      value={[
+                        "* * * * *",
+                        "*/5 * * * *",
+                        "0,30 * * * *",
+                        "0 * * * *",
+                        "0 0,12 * * *",
+                        "0 0 * * *",
+                        "0 0 * * 0",
+                        "0 0 1 * *",
+                        "0 0 1 1 *",
+                      ].includes(cronExpr) ? cronExpr : "__custom__"}
+                      onChange={(e) => {
+                        if (e.target.value !== "__custom__") setCronExpr(e.target.value);
+                      }}
+                    >
+                      <option value="* * * * *">Once Per Minute (* * * * *)</option>
+                      <option value="*/5 * * * *">Once Per Five Minutes (*/5 * * * *)</option>
+                      <option value="0,30 * * * *">Twice Per Hour (0,30 * * * *)</option>
+                      <option value="0 * * * *">Once Per Hour (0 * * * *)</option>
+                      <option value="0 0,12 * * *">Twice Per Day (0 0,12 * * *)</option>
+                      <option value="0 0 * * *">Once Per Day (0 0 * * *)</option>
+                      <option value="0 0 * * 0">Once Per Week (0 0 * * 0)</option>
+                      <option value="0 0 1 * *">Once Per Month (0 0 1 * *)</option>
+                      <option value="0 0 1 1 *">Once Per Year (0 0 1 1 *)</option>
+                      <option value="__custom__">Custom…</option>
+                    </select>
+                  </label>
+
+                  <div className="cron-fields">
+                    {[
+                      { label: "Minute", i: 0, options: [
+                        ["*", "Every Minute (*)"],
+                        ["*/2", "Every Other Minute (*/2)"],
+                        ["*/5", "Every Five Minutes (*/5)"],
+                        ["*/10", "Every Ten Minutes (*/10)"],
+                        ["*/15", "Every Fifteen Minutes (*/15)"],
+                        ["0,30", "Every Thirty Minutes (0,30)"],
+                        ...Array.from({ length: 60 }, (_, n) => [String(n), `:${String(n).padStart(2, "0")} (${n})`] as [string,string]),
+                      ] as [string,string][] },
+                      { label: "Hour", i: 1, options: [
+                        ["*", "Every Hour (*)"],
+                        ["*/2", "Every Other Hour (*/2)"],
+                        ["*/3", "Every Third Hour (*/3)"],
+                        ["*/4", "Every Fourth Hour (*/4)"],
+                        ["*/6", "Every Sixth Hour (*/6)"],
+                        ["0,12", "Every Twelve Hours (0,12)"],
+                        ...Array.from({ length: 24 }, (_, n) => {
+                          const ampm = n === 0 ? "12:00 AM (Midnight)" : n < 12 ? `${n}:00 AM` : n === 12 ? "12:00 PM (Noon)" : `${n - 12}:00 PM`;
+                          return [String(n), `${ampm} (${n})`] as [string,string];
+                        }),
+                      ] as [string,string][] },
+                      { label: "Day", i: 2, options: [
+                        ["*", "Every Day (*)"],
+                        ["*/2", "Every Other Day (*/2)"],
+                        ["1,15", "1st and 15th (1,15)"],
+                        ...Array.from({ length: 31 }, (_, i) => {
+                          const n = i + 1;
+                          const suf = n % 10 === 1 && n !== 11 ? "st" : n % 10 === 2 && n !== 12 ? "nd" : n % 10 === 3 && n !== 13 ? "rd" : "th";
+                          return [String(n), `${n}${suf} (${n})`] as [string,string];
+                        }),
+                      ] as [string,string][] },
+                      { label: "Month", i: 3, options: [
+                        ["*", "Every Month (*)"],
+                        ["*/2", "Every Other Month (*/2)"],
+                        ["*/3", "Every Three Months (*/3)"],
+                        ["*/6", "Every Six Months (*/6)"],
+                        ...["January","February","March","April","May","June","July","August","September","October","November","December"].map((name, i) => [String(i + 1), `${name} (${i + 1})`] as [string,string]),
+                      ] as [string,string][] },
+                      { label: "Weekday", i: 4, options: [
+                        ["*", "Every Day (*)"],
+                        ["1-5", "Every Weekday (1-5)"],
+                        ["0,6", "Every Weekend Day (0,6)"],
+                        ["1,3,5", "Every Monday, Wednesday, and Friday (1,3,5)"],
+                        ["2,4", "Every Tuesday and Thursday (2,4)"],
+                        ["0", "Sunday (0)"],
+                        ["1", "Monday (1)"],
+                        ["2", "Tuesday (2)"],
+                        ["3", "Wednesday (3)"],
+                        ["4", "Thursday (4)"],
+                        ["5", "Friday (5)"],
+                        ["6", "Saturday (6)"],
+                      ] as [string,string][] },
+                    ].map((f) => {
+                      const val = cronParts[f.i] ?? "*";
+                      const open = openCronField === f.i;
+                      return (
+                        <div key={f.label} className="cron-field">
+                          <label className="cron-field-label">{f.label}</label>
+                          <div className="cron-input-wrap">
+                            <input className="mono" value={val} onChange={(e) => setCronPart(f.i, e.target.value || "*")} />
+                            <button
+                              type="button"
+                              className={`cron-options-btn ${open ? "on" : ""}`}
+                              title={`${f.label} common settings`}
+                              aria-label={`${f.label} common settings`}
+                              onClick={() => setOpenCronField(open ? null : f.i)}
+                            >
+                              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                                <path d="M3 3h2v10H3zM7 3h2v10H7zM11 3h2v10h-2z" fill="currentColor" />
+                              </svg>
+                            </button>
+                          </div>
+                          {open && (
+                            <div className="cron-options-menu">
+                              {f.options.map(([v, label]) => (
+                                <button key={v} type="button" className={`cron-option ${val === v ? "selected" : ""}`} onClick={() => { setCronPart(f.i, v); setOpenCronField(null); }}>
+                                  {label}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
                 </div>
               )}
             </div>
@@ -1141,7 +1581,11 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
             <button
               type="submit"
               className="btn primary"
-              disabled={!command.trim()}
+              disabled={
+                runMode === "command"
+                  ? !command.trim()
+                  : !agentCli || !agentModel || !agentEffort || !agentPrompt.trim()
+              }
             >
               {entry ? "Save" : "Add"}
             </button>
@@ -1513,6 +1957,7 @@ interface EntryCardProps {
   running: boolean;
   errored: boolean;
   selected: boolean;
+  dropIndicator?: "before" | "after" | null;
   onSelect: () => void;
   onStart: () => void;
   onStop: () => void;
@@ -1520,14 +1965,20 @@ interface EntryCardProps {
   onDuplicate: () => void;
   onEdit: () => void;
   onRemove: () => void;
+  onMoveUp: () => void;
+  onMoveDown: () => void;
+  onPointerDownCard: (e: ReactPointerEvent<HTMLDivElement>) => void;
+  dragging?: boolean;
 }
 
 function EntryCard(props: EntryCardProps) {
   const { entry, running, errored, selected } = props;
   return (
     <div
-      className={`entry ${selected ? "selected" : ""} ${!entry.active ? "inactive" : ""}`}
+      className={`entry ${selected ? "selected" : ""} ${!entry.active ? "inactive" : ""} ${props.dropIndicator ? `drop-${props.dropIndicator}` : ""} ${props.dragging ? "dragging" : ""}`}
+      data-entry-id={entry.id}
       onClick={props.onSelect}
+      onPointerDown={props.onPointerDownCard}
     >
       <div className="entry-head">
         <span
@@ -1535,7 +1986,15 @@ function EntryCard(props: EntryCardProps) {
           title={running ? "running" : errored ? "exited with error" : "stopped"}
         />
         <div className="entry-label">
-          {entry.label || entry.command || "untitled"}
+          {entryDisplayName(entry)}
+        </div>
+        <div className="entry-reorder">
+          <button type="button" className="icon-btn entry-move-btn" title="Move up" aria-label="Move up" onClick={(e) => { e.stopPropagation(); props.onMoveUp(); }}>
+            <ChevronUpIcon className="icon-sm" />
+          </button>
+          <button type="button" className="icon-btn entry-move-btn" title="Move down" aria-label="Move down" onClick={(e) => { e.stopPropagation(); props.onMoveDown(); }}>
+            <ChevronDownIcon className="icon-sm" />
+          </button>
         </div>
         <input
           type="checkbox"
@@ -1626,9 +2085,20 @@ function EntryCard(props: EntryCardProps) {
           </button>
         </div>
       )}
-      <div className="entry-field entry-cmd" title={entry.command}>
-        ▶ {entry.command}
-      </div>
+      {entry.runMode === "agentPrompt" ? (
+        <>
+          <div className="entry-field entry-cmd" title={entrySubtitle(entry)}>
+            {entrySubtitle(entry)}
+          </div>
+          <div className="entry-field entry-prompt" title={entry.agentPrompt || ""}>
+            “ {(entry.agentPrompt || "").trim() || "No prompt"}
+          </div>
+        </>
+      ) : (
+        <div className="entry-field entry-cmd" title={entry.command}>
+          ▶ {entry.command}
+        </div>
+      )}
       <div className="entry-foot">
         <span className="entry-trigger" title="Trigger">
           ⏱ {triggerLabel(entry.trigger)}
@@ -1640,6 +2110,9 @@ function EntryCard(props: EntryCardProps) {
           >
             <ShieldIcon className="icon-sm" />
           </span>
+        )}
+        {entry.runMode === "agentPrompt" && (
+          <span className="entry-mode-badge">Prompt</span>
         )}
         <span
           className={`entry-status ${
@@ -1712,6 +2185,26 @@ function MainApp() {
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [form, setForm] = useState<FormState>(null);
+  const [logTab, setLogTab] = useState<"console" | "sessions">("console");
+  const [sessions, setSessions] = useState<SessionRecord[]>([]);
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [sessionLines, setSessionLines] = useState<LogLine[]>([]);
+  const [dragState, setDragState] = useState<{
+    id: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    ghostX: number;
+    ghostY: number;
+    offsetX: number;
+    offsetY: number;
+    active: boolean;
+    overId: string | null;
+    pos: "before" | "after" | null;
+    width: number;
+    height: number;
+  } | null>(null);
+  const entryListRef = useRef<HTMLDivElement>(null);
 
   // Lines arrive fast; buffer them and flush on a timer instead of one
   // re-render per line.
@@ -1883,6 +2376,25 @@ function MainApp() {
     () => entries.find((e) => e.id === selectedId) ?? null,
     [entries, selectedId],
   );
+  const showSessions = selected?.runMode === "agentPrompt";
+
+  useEffect(() => {
+    if (!showSessions && logTab === "sessions") setLogTab("console");
+  }, [showSessions, logTab]);
+
+  useEffect(() => {
+    if (!selectedId || logTab !== "sessions" || !showSessions) return;
+    api.getSessions(selectedId).then((s) => {
+      setSessions(s);
+      setSelectedSessionId((prev) => (prev && s.some((x) => x.id === prev)) ? prev : (s[0]?.id ?? null));
+    }).catch(() => setSessions([]));
+  }, [selectedId, logTab, running, showSessions]);
+
+  useEffect(() => {
+    if (!selectedSessionId || logTab !== "sessions" || !showSessions) { setSessionLines([]); return; }
+    api.getSessionLogs(selectedSessionId).then(setSessionLines).catch(() => setSessionLines([]));
+  }, [selectedSessionId, logTab, showSessions]);
+
   const lines = (selectedId && logs[selectedId]) || [];
   const lineCount = lines.length;
 
@@ -1905,6 +2417,14 @@ function MainApp() {
       rerunDelay: number;
       rerunBackoff: boolean;
       active: boolean;
+      runMode?: "command" | "agentPrompt";
+      agentCli?: string;
+      agentModel?: string;
+      agentEffort?: string;
+      agentPrompt?: string;
+      preCommand?: string;
+      postCommand?: string;
+      autoSwitchModel?: boolean;
     },
     startNow: boolean,
   ) => {
@@ -1952,6 +2472,96 @@ function MainApp() {
     const errors = await api.startAll().catch((e) => [String(e)]);
     if (errors.length) setError(errors.join(" · "));
   };
+
+  const moveEntry = (id: string, dir: -1 | 1) => {
+    setEntries((prev) => {
+      const idx = prev.findIndex((e) => e.id === id);
+      if (idx < 0) return prev;
+      const j = idx + dir;
+      if (j < 0 || j >= prev.length) return prev;
+      const next = [...prev];
+      const [item] = next.splice(idx, 1);
+      next.splice(j, 0, item);
+      void api.reorderEntries(next.map((e) => e.id)).catch((err) => setError(String(err)));
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    if (!dragState) return;
+    const onMove = (e: PointerEvent) => {
+      setDragState((prev) => {
+        if (!prev) return prev;
+        const dx = e.clientX - prev.startX;
+        const dy = e.clientY - prev.startY;
+        const active = prev.active || Math.hypot(dx, dy) > 6;
+        if (!active) return prev;
+        const ghostX = e.clientX - prev.offsetX;
+        const ghostY = e.clientY - prev.offsetY;
+        // auto-scroll
+        const el = entryListRef.current;
+        if (el) {
+          const r = el.getBoundingClientRect();
+          const edge = 40;
+          if (e.clientY - r.top < edge) el.scrollTop -= 14;
+          else if (r.bottom - e.clientY < edge) el.scrollTop += 14;
+        }
+        // find target card
+        const cards = Array.from(el?.querySelectorAll<HTMLElement>("[data-entry-id]") ?? []);
+        let overId: string | null = null;
+        let pos: "before" | "after" | null = null;
+        for (const card of cards) {
+          const id = card.dataset.entryId;
+          if (!id || id === prev.id) continue;
+          const rect = card.getBoundingClientRect();
+          if (e.clientY >= rect.top && e.clientY <= rect.bottom) {
+            overId = id;
+            pos = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
+            break;
+          }
+        }
+        // if below last
+        if (!overId && cards.length) {
+          const last = cards[cards.length - 1];
+          const rect = last.getBoundingClientRect();
+          if (e.clientY > rect.bottom) { overId = last.dataset.entryId ?? null; pos = "after"; }
+          const first = cards[0];
+          const rectF = first.getBoundingClientRect();
+          if (e.clientY < rectF.top) { overId = first.dataset.entryId ?? null; pos = "before"; }
+        }
+        return { ...prev, active, ghostX, ghostY, overId, pos };
+      });
+    };
+    const onUp = () => {
+      setDragState((prev) => {
+        if (!prev) return null;
+        if (!prev.active || !prev.overId || !prev.pos) return null;
+        const sourceId = prev.id;
+        const targetId = prev.overId;
+        const pos = prev.pos;
+        setEntries((items) => {
+          const from = items.findIndex((e) => e.id === sourceId);
+          let to = items.findIndex((e) => e.id === targetId);
+          if (from < 0 || to < 0 || sourceId === targetId) return items;
+          const next = [...items];
+          const [item] = next.splice(from, 1);
+          to = next.findIndex((e) => e.id === targetId);
+          let insertAt = pos === "after" ? to + 1 : to;
+          if (insertAt < 0) insertAt = next.length;
+          next.splice(insertAt, 0, item);
+          void api.reorderEntries(next.map((e) => e.id)).catch((err) => setError(String(err)));
+          return next;
+        });
+        return null;
+      });
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, [dragState?.active]);
 
   const remove = async (id: string) => {
     try {
@@ -2139,7 +2749,10 @@ function MainApp() {
                 </button>
               </div>
             </div>
-            <div className="entry-list">
+            <div
+              className="entry-list"
+              ref={entryListRef}
+            >
               {entries.length === 0 && (
                 <div className="empty">
                   No processes yet.
@@ -2156,15 +2769,51 @@ function MainApp() {
                   running={!!running[entry.id]}
                   errored={exits[entry.id] !== undefined}
                   selected={entry.id === selectedId}
-                  onSelect={() => setSelectedId(entry.id)}
+                  dropIndicator={dragState?.active && dragState.overId === entry.id ? dragState.pos : null}
+                  dragging={dragState?.active && dragState.id === entry.id}
+                  onSelect={() => { if (!dragState?.active) setSelectedId(entry.id); }}
                   onStart={() => start(entry.id)}
                   onStop={() => stop(entry.id)}
                   onToggleActive={() => toggleActive(entry)}
                   onDuplicate={() => setForm({ mode: "add", prefill: entry })}
                   onEdit={() => setForm({ mode: "edit", entry })}
                   onRemove={() => remove(entry.id)}
+                  onMoveUp={() => moveEntry(entry.id, -1)}
+                  onMoveDown={() => moveEntry(entry.id, 1)}
+                  onPointerDownCard={(e) => {
+                    if (e.button !== 0) return;
+                    const target = e.target as HTMLElement;
+                    // don't start drag when interacting with controls
+                    if (target.closest("button, input, select, textarea, a, .entry-reorder, .icon-btn")) return;
+                    const card = e.currentTarget as HTMLDivElement;
+                    const rect = card.getBoundingClientRect();
+                    setDragState({
+                      id: entry.id,
+                      pointerId: e.pointerId,
+                      startX: e.clientX,
+                      startY: e.clientY,
+                      ghostX: rect.left,
+                      ghostY: rect.top,
+                      offsetX: e.clientX - rect.left,
+                      offsetY: e.clientY - rect.top,
+                      active: false,
+                      overId: null,
+                      pos: null,
+                      width: rect.width,
+                      height: rect.height,
+                    });
+                  }}
                 />
               ))}
+              {dragState?.active && (() => {
+                const e = entries.find((x) => x.id === dragState.id);
+                if (!e) return null;
+                return (
+                  <div className="entry-drag-ghost" style={{ left: dragState.ghostX, top: dragState.ghostY, width: dragState.width }}>
+                    <div className="entry-label">{entryDisplayName(e)}</div>
+                  </div>
+                );
+              })()}
             </div>
           </section>
 
@@ -2182,55 +2831,99 @@ function MainApp() {
                             : "dot-off"
                       }`}
                     />
-                    <strong>
-                      {selected.label || selected.command || "untitled"}
-                    </strong>
+                    <strong>{entryDisplayName(selected)}</strong>
                   </>
                 ) : (
-                  <span className="muted">
-                    Select a process to see its output
-                  </span>
+                  <span className="muted">Select a process to see its output</span>
                 )}
               </div>
               <div className="log-actions">
-                <label className="check">
-                  <input
-                    type="checkbox"
-                    checked={autoScroll}
-                    onChange={(e) => setAutoScroll(e.target.checked)}
-                  />
-                  auto-scroll
-                </label>
-                <button
-                  className="btn small"
-                  onClick={copyLogs}
-                  disabled={!lines.length}
-                >
-                  {copied ? "Copied ✓" : "Copy"}
-                </button>
-                <button
-                  className="btn small"
-                  onClick={clearLogs}
-                  disabled={!lines.length}
-                >
-                  Clear
-                </button>
+                {(!showSessions || logTab === "console") && (
+                  <>
+                    <label className="check">
+                      <input type="checkbox" checked={autoScroll} onChange={(e) => setAutoScroll(e.target.checked)} />
+                      auto-scroll
+                    </label>
+                    <button className="btn small" onClick={copyLogs} disabled={!lines.length}>{copied ? "Copied ✓" : "Copy"}</button>
+                    <button className="btn small" onClick={clearLogs} disabled={!lines.length}>Clear</button>
+                  </>
+                )}
+                {showSessions && (
+                  <div className="segmented cols-2" role="tablist" aria-label="Console view" style={{ minWidth: 180 }}>
+                    <div className="segmented-pill" style={{ transform: `translateX(${logTab === "console" ? 0 : 100}%)` }} />
+                    {(["console", "sessions"] as const).map((key) => (
+                      <button key={key} type="button" role="tab" aria-selected={logTab === key} className={`segment ${logTab === key ? "on" : ""}`} onClick={() => setLogTab(key)}>
+                        {key === "console" ? "Console" : "Sessions"}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             </header>
-            <div className="log-body" ref={scrollRef}>
-              {lineCount === 0 ? (
-                <div className="log-empty">
-                  stdout / stderr of the selected process appears here.
+
+            {(!showSessions || logTab === "console") ? (
+              <div className="log-body" ref={scrollRef}>
+                {lineCount === 0 ? (
+                  <div className="log-empty">stdout / stderr of the selected process appears here.</div>
+                ) : (
+                  lines.map((l, i) => (
+                    <div key={`${l.seq}-${i}`} className={`line line-${l.stream}`}>
+                      <span className="line-num">{i + 1}</span>
+                      <span className="line-text">{stripAnsi(l.text) || " "}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            ) : (
+              <div className="sessions-split">
+                <div className="sessions-list">
+                  {!selected ? (
+                    <div className="log-empty">Select a process to see sessions.</div>
+                  ) : sessions.length === 0 ? (
+                    <div className="log-empty">No sessions yet for this process.</div>
+                  ) : (
+                    sessions.map((s) => (
+                      <button key={s.id} type="button" className={`session-item ${selectedSessionId === s.id ? "selected" : ""}`} onClick={() => setSelectedSessionId(s.id)}>
+                        <div className="session-item-top">
+                          <div className="session-item-name">{s.name || "session"}</div>
+                          <button
+                            type="button"
+                            className="icon-btn session-copy-btn"
+                            title="Copy session id"
+                            aria-label="Copy session id"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void navigator.clipboard.writeText(s.providerSessionId || s.id).catch((err) => {
+                                console.error("failed to copy session id", err);
+                              });
+                            }}
+                          >
+                            <CopyIcon className="icon-sm" />
+                          </button>
+                        </div>
+                        <div className="session-item-meta">{new Date(s.startedAt).toLocaleString()}{s.agentModel ? ` · ${s.agentModel}` : ""}</div>
+                      </button>
+                    ))
+                  )}
                 </div>
-              ) : (
-                lines.map((l, i) => (
-                  <div key={`${l.seq}-${i}`} className={`line line-${l.stream}`}>
-                    <span className="line-num">{i + 1}</span>
-                    <span className="line-text">{l.text || " "}</span>
-                  </div>
-                ))
-              )}
-            </div>
+                <div className="session-chat">
+                  {!selectedSessionId ? (
+                    <div className="log-empty">Select a session to see its chat/log.</div>
+                  ) : sessionLines.length === 0 ? (
+                    <div className="log-empty">No logs captured for this session.</div>
+                  ) : (
+                    <div className="log-body session-chat-body">
+                      {sessionLines.map((l, i) => (
+                        <div key={`${l.seq}-${i}`} className={`line line-${l.stream}`}>
+                          <span className="line-num">{i + 1}</span>
+                          <span className="line-text">{stripAnsi(l.text) || " "}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </section>
         </main>
       ) : (

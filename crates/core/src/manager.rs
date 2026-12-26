@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::model::{Alias, Entry, ErrorPolicy, Event, LogLine, Persisted, Settings, Trigger};
+use crate::model::{Alias, Entry, ErrorPolicy, Event, LogLine, Persisted, RunMode, SessionRecord, Settings, Trigger};
 use crate::Sink;
 
 const MAX_LOG_LINES: usize = 5000;
@@ -39,6 +39,10 @@ pub struct Manager {
     last_exits: Mutex<HashMap<String, Option<i32>>>,
     /// Error re-runs performed since the last manual start (per entry).
     rerun_progress: Mutex<HashMap<String, i32>>,
+    sessions: Mutex<Vec<SessionRecord>>,
+    session_logs: Mutex<HashMap<String, Vec<LogLine>>>,
+    current_session: Mutex<HashMap<String, String>>, // entry_id -> session_id
+    auto_switch_used: Mutex<std::collections::HashSet<String>>, // session_ids where fallback already attempted
     settings: Mutex<Settings>,
     config_path: PathBuf,
     seq: AtomicU64,
@@ -55,6 +59,10 @@ impl Manager {
             procs: Mutex::new(HashMap::new()),
             last_exits: Mutex::new(HashMap::new()),
             rerun_progress: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(Vec::new()),
+            session_logs: Mutex::new(HashMap::new()),
+            current_session: Mutex::new(HashMap::new()),
+            auto_switch_used: Mutex::new(std::collections::HashSet::new()),
             settings: Mutex::new(Settings::default()),
             config_path,
             // Seed from the clock so sequence numbers stay unique across
@@ -93,6 +101,20 @@ impl Manager {
             }
             buf.push(line.clone());
         }
+        // Mirror into current session logs (if any)
+        if let Ok(cur) = self.current_session.lock() {
+            if let Some(sid) = cur.get(id).cloned() {
+                drop(cur);
+                if let Ok(mut slog) = self.session_logs.lock() {
+                    let buf = slog.entry(sid).or_default();
+                    if buf.len() >= MAX_LOG_LINES {
+                        let excess = buf.len() + 1 - MAX_LOG_LINES;
+                        buf.drain(0..excess);
+                    }
+                    buf.push(line.clone());
+                }
+            }
+        }
         self.emit(Event::Log {
             id: id.to_string(),
             line,
@@ -114,6 +136,51 @@ impl Manager {
         self.sys(id, "log cleared".to_string());
     }
 
+    fn new_session_id(&self) -> String {
+        format!("run-{}-{}", now_ms(), self.next_seq())
+    }
+
+    pub fn sessions_for(&self, entry_id: &str) -> Vec<SessionRecord> {
+        self.sessions
+            .lock()
+            .map(|s| {
+                let mut v: Vec<SessionRecord> = s.iter().filter(|r| r.entry_id == entry_id).cloned().collect();
+                v.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+                v
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn session_logs(&self, session_id: &str) -> Vec<LogLine> {
+        self.session_logs.lock().map(|m| m.get(session_id).cloned().unwrap_or_default()).unwrap_or_default()
+    }
+
+    pub fn sessions_for_entry_session(&self, session_id: &str) -> Option<SessionRecord> {
+        self.sessions.lock().ok().and_then(|s| s.iter().find(|r| r.id == session_id).cloned())
+    }
+
+    pub fn set_provider_session_id(&self, session_id: &str, provider_session_id: &str) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            if let Some(s) = sessions.iter_mut().find(|s| s.id == session_id) {
+                s.provider_session_id = Some(provider_session_id.to_string());
+            }
+        }
+        self.save();
+    }
+
+    fn logs_indicate_model_issue(&self, entry_id: &str) -> bool {
+        let logs = self.logs.lock().map(|m| m.get(entry_id).cloned().unwrap_or_default()).unwrap_or_default();
+        let tail = logs.iter().rev().take(80).map(|l| l.text.to_lowercase()).collect::<Vec<_>>().join("\n");
+        tail.contains("model unavailable")
+            || tail.contains("model not found")
+            || tail.contains("no available model")
+            || tail.contains("insufficient")
+            || tail.contains("quota")
+            || tail.contains("rate limit")
+            || tail.contains("tokens")
+            || tail.contains("credit")
+    }
+
     // -----------------------------------------------------------------
     // Persistence
     // -----------------------------------------------------------------
@@ -130,6 +197,9 @@ impl Manager {
         }
         if let Ok(mut aliases) = self.aliases.lock() {
             *aliases = persisted.aliases;
+        }
+        if let Ok(mut sessions) = self.sessions.lock() {
+            *sessions = persisted.sessions;
         }
         if let Ok(mut settings) = self.settings.lock() {
             *settings = Settings {
@@ -156,6 +226,7 @@ impl Manager {
             alias_command,
             entries: self.entries.lock().map(|e| e.clone()).unwrap_or_default(),
             aliases: self.aliases.lock().map(|a| a.clone()).unwrap_or_default(),
+            sessions: self.sessions.lock().map(|s| s.clone()).unwrap_or_default(),
         };
         if let Some(parent) = self.config_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -193,6 +264,25 @@ impl Manager {
                 .ok_or_else(|| "entry not found".to_string())?;
             *existing = entry;
         }
+        self.save();
+        Ok(())
+    }
+
+    pub fn reorder_entries(&self, ids: Vec<String>) -> Result<(), String> {
+        let mut entries = self.entries.lock().map_err(|_| "state poisoned".to_string())?;
+        let mut by_id: std::collections::HashMap<String, Entry> = entries.drain(..).map(|e| (e.id.clone(), e)).collect();
+        let mut next = Vec::with_capacity(by_id.len());
+        for id in ids {
+            if let Some(e) = by_id.remove(&id) {
+                next.push(e);
+            }
+        }
+        // append any entries not included (safety)
+        let mut rest: Vec<Entry> = by_id.into_values().collect();
+        rest.sort_by(|a, b| a.id.cmp(&b.id));
+        next.extend(rest);
+        *entries = next;
+        drop(entries);
         self.save();
         Ok(())
     }
@@ -378,13 +468,132 @@ impl Manager {
             return Err("entry is deactivated".into());
         }
 
-        let command = entry.command.trim().to_string();
-        if command.is_empty() {
-            return Err("command is empty".into());
-        }
         if !entry.dir.trim().is_empty() && !Path::new(entry.dir.trim()).is_dir() {
             return Err(format!("directory does not exist: {}", entry.dir));
         }
+
+        let command = if entry.run_mode == RunMode::AgentPrompt {
+            let agent_cli = entry.agent_cli.as_deref().unwrap_or("").trim().to_string();
+            let prompt = entry.agent_prompt.as_deref().unwrap_or("").trim().to_string();
+            if agent_cli.is_empty() {
+                return Err("agent CLI is not set".into());
+            }
+            if prompt.is_empty() {
+                return Err("prompt is empty".into());
+            }
+            let model = entry.agent_model.as_deref().unwrap_or("").trim();
+            let effort = entry.agent_effort.as_deref().unwrap_or("").trim();
+            let model = if model.eq_ignore_ascii_case("default") { "" } else { model };
+            let effort = if effort.eq_ignore_ascii_case("default") { "" } else { effort };
+            // Simple escaping for shell double-quoted strings (MVP; may be fragile).
+            let escaped_prompt = prompt
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\r', " ")
+                .replace('\n', " ");
+            let mut agent_cmd = match agent_cli.as_str() {
+                "opencode" | "opencode2" => {
+                    let bin = agent_cli.as_str();
+                    let title = prompt
+                        .chars()
+                        .take(50)
+                        .collect::<String>()
+                        .replace('\\', " ")
+                        .replace('"', "'")
+                        .replace('\r', " ")
+                        .replace('\n', " ");
+                    let mut c = format!("{} run --title \"on-start-up: {}\"", bin, title);
+                    if !model.is_empty() {
+                        c.push_str(&format!(" --model \"{}\"", model.replace('"', "\\\"")));
+                    }
+                    // OpenCode CLI does not take a generic --effort flag in this integration.
+                    c.push_str(&format!(" -- \"{}\"", escaped_prompt));
+                    c
+                }
+                "claude" => {
+                    let mut c = format!("claude -p \"{}\"", escaped_prompt);
+                    if !model.is_empty() {
+                        c.push_str(&format!(" --model \"{}\"", model.replace('"', "\\\"")));
+                    }
+                    if !effort.is_empty() {
+                        c.push_str(&format!(" --effort \"{}\"", effort.replace('"', "\\\"")));
+                    }
+                    c
+                }
+                "codex" => {
+                    let mut c = format!("codex exec \"{}\"", escaped_prompt);
+                    if !model.is_empty() {
+                        c.push_str(&format!(" --model \"{}\"", model.replace('"', "\\\"")));
+                    }
+                    if !effort.is_empty() {
+                        // Codex CLI supports reasoning effort via config override.
+                        c.push_str(&format!(" -c model_reasoning_effort=\"{}\"", effort.replace('"', "\\\"")));
+                    }
+                    c
+                }
+                "grok" => {
+                    format!("grok \"{}\"", escaped_prompt)
+                }
+                "cursor-agent" | "cursor" => {
+                    let bin = agent_cli.as_str();
+                    let mut c = format!("{} \"{}\"", bin, escaped_prompt);
+                    if !model.is_empty() {
+                        c.push_str(&format!(" --model \"{}\"", model.replace('"', "\\\"")));
+                    }
+                    c
+                }
+                "copilot" => {
+                    let mut c = format!("copilot -p \"{}\"", escaped_prompt);
+                    if !model.is_empty() {
+                        c.push_str(&format!(" --model \"{}\"", model.replace('"', "\\\"")));
+                    }
+                    c
+                }
+                "gh" => {
+                    // assumes `gh copilot suggest` style is interactive; not ideal for prompt mode
+                    format!("gh copilot suggest \"{}\"", escaped_prompt)
+                }
+                "gemini" => {
+                    let mut c = format!("gemini \"{}\"", escaped_prompt);
+                    if !model.is_empty() {
+                        c.push_str(&format!(" --model \"{}\"", model.replace('"', "\\\"")));
+                    }
+                    c
+                }
+                "aider" => {
+                    let mut c = format!("aider --message \"{}\"", escaped_prompt);
+                    if !model.is_empty() {
+                        c.push_str(&format!(" --model \"{}\"", model.replace('"', "\\\"")));
+                    }
+                    c
+                }
+                "amp" => {
+                    format!("amp \"{}\"", escaped_prompt)
+                }
+                other => {
+                    // Generic fallback: try passing prompt as a quoted argument
+                    format!("{} \"{}\"", other.replace('"', ""), escaped_prompt)
+                }
+            };
+            let pre = entry.pre_command.as_deref().unwrap_or("").trim();
+            let post = entry.post_command.as_deref().unwrap_or("").trim();
+            if !pre.is_empty() {
+                agent_cmd = format!("{} && {}", pre, agent_cmd);
+            }
+            if !post.is_empty() {
+                agent_cmd = format!("{} && {}", agent_cmd, post);
+            }
+            agent_cmd
+        } else {
+            let command = entry.command.trim().to_string();
+            if command.is_empty() {
+                return Err("command is empty".into());
+            }
+            command
+        };
+
+        self.sys(id, format!("exec: {}", command));
+
         // Commands run through the platform shell so things like
         // "npm run dev" or "python main.py" work verbatim.
         let mut cmd = {
@@ -392,8 +601,16 @@ impl Manager {
             {
                 use std::os::windows::process::CommandExt;
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                // Write command to a temp .cmd file to avoid cmd.exe inline-quote parsing bugs.
+                let safe_id: String = id.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+                let script_path = std::env::temp_dir().join(format!("on-start-up-{}.cmd", safe_id));
+                let script_body = format!("@echo off\r\n{}\r\n", command);
                 let mut c = Command::new("cmd");
-                c.args(["/C", &command]);
+                if std::fs::write(&script_path, script_body).is_ok() {
+                    c.args(["/C", &script_path.to_string_lossy().to_string()]);
+                } else {
+                    c.args(["/C", &command]);
+                }
                 c.creation_flags(CREATE_NO_WINDOW);
                 c
             }
@@ -434,6 +651,38 @@ impl Manager {
         let stderr = child.stderr.take();
         let child = Arc::new(Mutex::new(child));
         let stop_requested = Arc::new(AtomicBool::new(false));
+
+        // Create a session record for this run
+        let session_id = self.new_session_id();
+        let session_name = if entry.run_mode == RunMode::AgentPrompt {
+            let agent = entry.agent_cli.as_deref().unwrap_or("agent");
+            let prompt = entry.agent_prompt.as_deref().unwrap_or("").trim();
+            let short: String = prompt.chars().take(40).collect();
+            if short.is_empty() { format!("{} session", agent) } else { format!("{}: {}", agent, short) }
+        } else {
+            let short: String = entry.command.trim().chars().take(40).collect();
+            if short.is_empty() { "command session".to_string() } else { short }
+        };
+        let session_record = SessionRecord {
+            id: session_id.clone(),
+            entry_id: id.to_string(),
+            started_at: now_ms(),
+            ended_at: None,
+            exit_code: None,
+            name: session_name,
+            prompt: entry.agent_prompt.clone(),
+            agent_cli: entry.agent_cli.clone(),
+            agent_model: entry.agent_model.clone(),
+            agent_effort: entry.agent_effort.clone(),
+            provider_session_id: None,
+        };
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.push(session_record);
+        }
+        if let Ok(mut cur) = self.current_session.lock() {
+            cur.insert(id.to_string(), session_id.clone());
+        }
+        self.save();
 
         if let Ok(mut procs) = self.procs.lock() {
             procs.insert(
@@ -483,6 +732,7 @@ impl Manager {
         // Watch for exit in the background so the UI always gets a final event.
         let manager = Arc::clone(self);
         let id = id.to_string();
+        let session_id_for_exit = session_id.clone();
         std::thread::spawn(move || {
             let exit_code = loop {
                 let mut result: Option<Option<i32>> = None;
@@ -517,8 +767,33 @@ impl Manager {
                 }
             }
 
-            // Apply the entry's on-error policy.
+            // Auto-switch model fallback (one attempt per session): try selected model first next run.
+            let mut fallback_started = false;
             if !expected && exit_code != Some(0) {
+                let entry_opt = manager.entries.lock().ok().and_then(|entries| entries.iter().find(|e| e.id == id).cloned());
+                if let Some(entry) = entry_opt {
+                    if entry.run_mode == RunMode::AgentPrompt && entry.auto_switch_model {
+                        let already = manager.auto_switch_used.lock().map(|s| s.contains(&session_id_for_exit)).unwrap_or(false);
+                        let has_model = entry.agent_model.as_deref().map(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("default")).unwrap_or(false);
+                        if !already && has_model && manager.logs_indicate_model_issue(&id) {
+                            if let Ok(mut s) = manager.auto_switch_used.lock() { s.insert(session_id_for_exit.clone()); }
+                            let original_model = entry.agent_model.clone();
+                            manager.sys(&id, format!("auto-switch: model '{}' unavailable/depleted, retrying once with default/available model", original_model.clone().unwrap_or_default()));
+                            if let Ok(mut entries) = manager.entries.lock() {
+                                if let Some(e) = entries.iter_mut().find(|e| e.id == id) { e.agent_model = None; }
+                            }
+                            let started = manager.start_as(&id, true).is_ok();
+                            if let Ok(mut entries) = manager.entries.lock() {
+                                if let Some(e) = entries.iter_mut().find(|e| e.id == id) { e.agent_model = original_model; }
+                            }
+                            fallback_started = started;
+                        }
+                    }
+                }
+            }
+
+            // Apply the entry's on-error policy.
+            if !expected && exit_code != Some(0) && !fallback_started {
                 let entry = manager.entries().into_iter().find(|e| e.id == id);
                 if let Some(entry) = entry {
                     match entry.error_policy {
@@ -584,6 +859,20 @@ impl Manager {
                     }
                 }
             }
+
+            // Finalize session record
+            if let Ok(mut sessions) = manager.sessions.lock() {
+                if let Some(s) = sessions.iter_mut().find(|s| s.id == session_id_for_exit) {
+                    s.ended_at = Some(now_ms());
+                    s.exit_code = exit_code;
+                }
+            }
+            if let Ok(mut cur) = manager.current_session.lock() {
+                if cur.get(&id).map(|v| v.as_str()) == Some(session_id_for_exit.as_str()) {
+                    cur.remove(&id);
+                }
+            }
+            manager.save();
 
             let text = match exit_code {
                 Some(code) => format!("process exited with code {code}"),

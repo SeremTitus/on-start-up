@@ -3,7 +3,9 @@ export type Trigger =
   | { kind: "startup" }
   | { kind: "once"; date: string; time: string }
   | { kind: "daily"; time: string }
-  | { kind: "weekly"; days: number[]; time: string };
+  | { kind: "interval"; days: number; hours: number; minutes: number; seconds: number }
+  | { kind: "weekly"; days: number[]; time: string }
+  | { kind: "cron"; expr: string };
 
 /** A custom, user-imported sound (data URL). */
 export interface CustomSound {
@@ -26,10 +28,25 @@ export interface Alerts {
 /** What to do when a process exits with an error. */
 export type ErrorPolicy = "ignore" | "stopRuns" | "rerun";
 
+export type RunMode = "command" | "agentPrompt";
+
+export interface AgentCliInfo {
+  id: string;
+  label: string;
+  command: string;
+}
+
+export interface AgentOptionsResponse {
+  agent: string;
+  models: string[];
+  efforts: string[];
+}
+
 export interface Entry {
   id: string;
   label: string;
   dir: string;
+  /** Shell command (used when runMode is "command" or unset). */
   command: string;
   trigger: Trigger;
   alerts: Alerts;
@@ -45,12 +62,28 @@ export interface Entry {
   /** Whether the entry is active. Deactivated entries do not run automatically. */
   active: boolean;
   lastFired?: string;
+  /** How this entry runs. Missing means "command" (backward compatible). */
+  runMode?: RunMode;
+  /** Agent CLI id when runMode is "agentPrompt". */
+  agentCli?: string;
+  /** Optional model name/id passed to the agent CLI. */
+  agentModel?: string;
+  /** Optional effort level passed to the agent CLI. */
+  agentEffort?: string;
+  /** Prompt text when runMode is "agentPrompt". */
+  agentPrompt?: string;
+  /** Optional shell command to run before the main action. */
+  preCommand?: string;
+  /** Optional shell command to run after the main action (runs only if prior steps succeeded). */
+  postCommand?: string;
+  /** For agentPrompt mode: if selected model is unavailable/depleted, retry once with another available model (next run tries selected model first). */
+  autoSwitchModel?: boolean;
 }
 
 /** Payload for creating an entry (the service assigns id and bookkeeping). */
 export type EntryPayload = Omit<Entry, "id" | "lastFired">;
 
-export type LogStream = "stdout" | "stderr" | "sys";
+export type LogStream = "stdout" | "stderr" | "sys" | "user" | "assistant" | "text";
 
 export interface LogLine {
   /** Monotonic id, used to merge snapshots and live events without duplicates. */
@@ -59,6 +92,20 @@ export interface LogLine {
   text: string;
   /** Unix timestamp in milliseconds. */
   ts: number;
+}
+
+export interface SessionRecord {
+  id: string;
+  entryId: string;
+  startedAt: number;
+  endedAt?: number;
+  exitCode?: number | null;
+  name: string;
+  prompt?: string;
+  agentCli?: string;
+  agentModel?: string;
+  agentEffort?: string;
+  providerSessionId?: string;
 }
 
 export type AliasRuleMode = "active" | "deactive";
