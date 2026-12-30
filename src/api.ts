@@ -11,6 +11,7 @@ import type {
   ServerState,
   Settings,
   StreamEvent,
+  TerminalInfo,
 } from "./types";
 
 let base = "";
@@ -45,6 +46,7 @@ export const ensureServer = () => invoke<EnsureResult>("ensure_server");
 export const getState = () => req<ServerState>("/state");
 
 let agentClisCache: AgentCliInfo[] | null = null;
+let terminalsCache: TerminalInfo[] | null = null;
 const agentOptionsCache = new Map<string, { agent: string; models: string[]; efforts: string[] }>();
 
 export const getAgentClis = async (force = false) => {
@@ -52,6 +54,13 @@ export const getAgentClis = async (force = false) => {
   const res = await req<{ available: AgentCliInfo[] }>("/agent-clis");
   agentClisCache = res.available;
   return agentClisCache;
+};
+
+export const getTerminals = async (force = false) => {
+  if (!force && terminalsCache) return terminalsCache;
+  const res = await req<{ available: TerminalInfo[] }>("/terminals");
+  terminalsCache = res.available;
+  return terminalsCache;
 };
 
 export const getAgentOptions = async (agent: string, force = false) => {

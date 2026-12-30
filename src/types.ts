@@ -1,6 +1,7 @@
 /** When a process should run. */
 export type Trigger =
   | { kind: "startup" }
+  | { kind: "keepAlive" }
   | { kind: "once"; date: string; time: string }
   | { kind: "daily"; time: string }
   | { kind: "interval"; days: number; hours: number; minutes: number; seconds: number }
@@ -34,6 +35,12 @@ export interface AgentCliInfo {
   id: string;
   label: string;
   command: string;
+}
+
+export interface TerminalInfo {
+  id: string;
+  label: string;
+  available: boolean;
 }
 
 export interface AgentOptionsResponse {
@@ -78,6 +85,8 @@ export interface Entry {
   postCommand?: string;
   /** For agentPrompt mode: if selected model is unavailable/depleted, retry once with another available model (next run tries selected model first). */
   autoSwitchModel?: boolean;
+  /** Terminal/shell used to run command-mode entries (e.g. "default", "cmd", "powershell", "bash"). */
+  terminal?: string;
 }
 
 /** Payload for creating an entry (the service assigns id and bookkeeping). */

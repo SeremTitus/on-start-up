@@ -592,38 +592,11 @@ impl Manager {
             command
         };
 
-        self.sys(id, format!("exec: {}", command));
+        let terminal_id = entry.terminal.as_deref().unwrap_or("default");
+        self.sys(id, format!("exec ({}): {}", terminal_id, command));
 
-        // Commands run through the platform shell so things like
-        // "npm run dev" or "python main.py" work verbatim.
-        let mut cmd = {
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                // Write command to a temp .cmd file to avoid cmd.exe inline-quote parsing bugs.
-                let safe_id: String = id.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-                let script_path = std::env::temp_dir().join(format!("on-start-up-{}.cmd", safe_id));
-                let script_body = format!("@echo off\r\n{}\r\n", command);
-                let mut c = Command::new("cmd");
-                if std::fs::write(&script_path, script_body).is_ok() {
-                    c.args(["/C", &script_path.to_string_lossy().to_string()]);
-                } else {
-                    c.args(["/C", &command]);
-                }
-                c.creation_flags(CREATE_NO_WINDOW);
-                c
-            }
-            #[cfg(not(windows))]
-            {
-                use std::os::unix::process::CommandExt;
-                let mut c = Command::new("sh");
-                c.args(["-c", &command]);
-                // Own process group so the whole tree can be killed on stop.
-                c.process_group(0);
-                c
-            }
-        };
+        // Commands run through the selected terminal/shell.
+        let mut cmd = crate::terminal::build_shell_command(terminal_id, id, &command);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -793,55 +766,24 @@ impl Manager {
             }
 
             // Apply the entry's on-error policy.
-            if !expected && exit_code != Some(0) && !fallback_started {
+            if !expected && !fallback_started {
                 let entry = manager.entries().into_iter().find(|e| e.id == id);
                 if let Some(entry) = entry {
-                    match entry.error_policy {
-                        ErrorPolicy::StopRuns => {
-                            if let Ok(mut entries) = manager.entries.lock() {
-                                if let Some(e) = entries.iter_mut().find(|e| e.id == id) {
-                                    e.active = false;
-                                }
-                            }
-                            manager.save();
-                            manager.sys(
-                                &id,
-                                "deactivated after error — start manually to resume".to_string(),
-                            );
-                        }
-                        ErrorPolicy::Rerun => {
-                            let done = manager
-                                .rerun_progress
-                                .lock()
-                                .map(|p| p.get(&id).copied().unwrap_or(0))
-                                .unwrap_or(0);
-                            if entry.error_reruns < 1 || done < entry.error_reruns {
-                                if let Ok(mut p) = manager.rerun_progress.lock() {
-                                    p.insert(id.clone(), done + 1);
-                                }
-                                // Wait before re-running (optionally growing
-                                // exponentially) so a crash loop doesn't hammer
-                                // the machine.
-                                let attempt = done + 1;
-                                let mut delay = entry.rerun_delay;
-                                if entry.rerun_backoff {
-                                    delay = delay
-                                        .saturating_mul(1u64 << (attempt.min(6) - 1).min(5));
-                                }
-                                let delay = delay.min(600);
-                                manager.sys(
-                                    &id,
-                                    format!("re-running after error ({attempt}) in {delay}s"),
-                                );
-                                let m = Arc::clone(&manager);
-                                let rid = id.clone();
-                                std::thread::spawn(move || {
-                                    std::thread::sleep(Duration::from_secs(delay));
-                                    let _ = m.start_as(&rid, true);
-                                });
-                            } else {
-                                // Circuit breaker: the fixed rerun budget is
-                                // spent — give up and stop future runs.
+                    if entry.trigger == Trigger::KeepAlive {
+                        let delay = entry.rerun_delay.max(1).min(600);
+                        manager.sys(
+                            &id,
+                            format!("keep alive: exited, restarting in {delay}s"),
+                        );
+                        let m = Arc::clone(&manager);
+                        let rid = id.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_secs(delay));
+                            let _ = m.start_as(&rid, true);
+                        });
+                    } else if exit_code != Some(0) {
+                        match entry.error_policy {
+                            ErrorPolicy::StopRuns => {
                                 if let Ok(mut entries) = manager.entries.lock() {
                                     if let Some(e) = entries.iter_mut().find(|e| e.id == id) {
                                         e.active = false;
@@ -850,12 +792,57 @@ impl Manager {
                                 manager.save();
                                 manager.sys(
                                     &id,
-                                    "rerun limit reached — deactivated (start manually to resume)"
-                                        .to_string(),
+                                    "deactivated after error — start manually to resume".to_string(),
                                 );
                             }
+                            ErrorPolicy::Rerun => {
+                                let done = manager
+                                    .rerun_progress
+                                    .lock()
+                                    .map(|p| p.get(&id).copied().unwrap_or(0))
+                                    .unwrap_or(0);
+                                if entry.error_reruns < 1 || done < entry.error_reruns {
+                                    if let Ok(mut p) = manager.rerun_progress.lock() {
+                                        p.insert(id.clone(), done + 1);
+                                    }
+                                    // Wait before re-running (optionally growing
+                                    // exponentially) so a crash loop doesn't hammer
+                                    // the machine.
+                                    let attempt = done + 1;
+                                    let mut delay = entry.rerun_delay;
+                                    if entry.rerun_backoff {
+                                        delay = delay
+                                            .saturating_mul(1u64 << (attempt.min(6) - 1).min(5));
+                                    }
+                                    let delay = delay.min(600);
+                                    manager.sys(
+                                        &id,
+                                        format!("re-running after error ({attempt}) in {delay}s"),
+                                    );
+                                    let m = Arc::clone(&manager);
+                                    let rid = id.clone();
+                                    std::thread::spawn(move || {
+                                        std::thread::sleep(Duration::from_secs(delay));
+                                        let _ = m.start_as(&rid, true);
+                                    });
+                                } else {
+                                    // Circuit breaker: the fixed rerun budget is
+                                    // spent — give up and stop future runs.
+                                    if let Ok(mut entries) = manager.entries.lock() {
+                                        if let Some(e) = entries.iter_mut().find(|e| e.id == id) {
+                                            e.active = false;
+                                        }
+                                    }
+                                    manager.save();
+                                    manager.sys(
+                                        &id,
+                                        "rerun limit reached — deactivated (start manually to resume)"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            ErrorPolicy::Ignore => {}
                         }
-                        ErrorPolicy::Ignore => {}
                     }
                 }
             }
@@ -915,7 +902,7 @@ impl Manager {
     pub fn start_startup_entries(self: &Arc<Self>) -> Vec<String> {
         self.start_matching(
             |e| {
-                e.trigger == Trigger::Startup
+                (e.trigger == Trigger::Startup || e.trigger == Trigger::KeepAlive)
                     && e.active
                     && !e.command.trim().is_empty()
             },

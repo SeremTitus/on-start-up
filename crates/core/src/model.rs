@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub enum Trigger {
     /// Run automatically when the service starts (default).
     Startup,
+    /// Run on service start and restart automatically if it crashes.
+    KeepAlive,
     /// One-shot run at a date + time. `date` is "YYYY-MM-DD", `time` is "HH:MM" (local time).
     Once { date: String, time: String },
     /// Every day at `time`.
@@ -168,6 +170,9 @@ pub struct Entry {
     /// For agentPrompt mode: if selected model is unavailable/depleted, retry once with another available model.
     #[serde(default)]
     pub auto_switch_model: bool,
+    /// Terminal/shell used to run command-mode entries (e.g. "default", "cmd", "powershell", "bash").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
 }
 
 fn infinite() -> i32 {

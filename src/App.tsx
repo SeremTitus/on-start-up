@@ -14,6 +14,7 @@ import type {
   SessionRecord,
   Settings,
   StreamEvent,
+  TerminalInfo,
   Trigger,
 } from "./types";
 import {
@@ -23,7 +24,7 @@ import {
   TONE_LIST,
   unlockAudio,
 } from "./sound";
-import { ArrowUpRightIcon, BackIcon, ChevronDownIcon, ChevronUpIcon, CopyIcon, DuplicateIcon, InfinityIcon, PencilIcon, ShieldIcon, SlidersIcon, TerminalIcon } from "./icons";
+import { ArrowUpRightIcon, BackIcon, ChevronDownIcon, ChevronUpIcon, CopyIcon, DuplicateIcon, InfinityIcon, PencilIcon, ShieldIcon, SlidersIcon, TerminalIcon, TerminalBrandIcon } from "./icons";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { sendNotification } from "@tauri-apps/plugin-notification";
@@ -37,6 +38,8 @@ function triggerLabel(t: Trigger): string {
   switch (t.kind) {
     case "startup":
       return "on start up";
+    case "keepAlive":
+      return "keep alive";
     case "daily":
       return `every day ${t.time}`;
     case "interval": {
@@ -620,6 +623,7 @@ interface EntryFormProps {
       preCommand?: string;
       postCommand?: string;
       autoSwitchModel?: boolean;
+      terminal?: string;
     },
     startNow: boolean,
   ) => void;
@@ -630,6 +634,13 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
   const [label, setLabel] = useState(entry?.label ?? "");
   const [dir, setDir] = useState(entry?.dir ?? "");
   const [command, setCommand] = useState(entry?.command ?? "");
+  const [terminal, setTerminal] = useState(entry?.terminal ?? "default");
+  const [terminals, setTerminals] = useState<TerminalInfo[]>([]);
+  const [terminalOpen, setTerminalOpen] = useState(false);
+  const [terminalMenuPos, setTerminalMenuPos] = useState<{ top: number; left: number; width: number } | null>(null);
+  const terminalRef = useRef<HTMLDivElement | null>(null);
+  const terminalOpenRef = useRef(false);
+  terminalOpenRef.current = terminalOpen;
   const [runMode, setRunMode] = useState<"command" | "agentPrompt">(entry?.runMode ?? "command");
   const [agentCli, setAgentCli] = useState(entry?.agentCli ?? "");
   const [agentModel, setAgentModel] = useState(entry?.agentModel ?? "");
@@ -647,11 +658,17 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
 
   // --- trigger (run) ---
   const initial = entry?.trigger;
-  const [mode, setMode] = useState<"startup" | "schedule">(
-    initial && initial.kind !== "startup" ? "schedule" : "startup",
+  const [mode, setMode] = useState<"startup" | "keepalive" | "schedule">(
+    !initial || initial.kind === "startup"
+      ? "startup"
+      : initial.kind === "keepAlive"
+        ? "keepalive"
+        : "schedule",
   );
   const [freq, setFreq] = useState<"once" | "daily" | "weekly" | "cron" | "interval">(
-    initial && initial.kind !== "startup" ? (initial.kind as any) : "daily",
+    initial && initial.kind !== "startup" && initial.kind !== "keepAlive"
+      ? (initial.kind as any)
+      : "daily",
   );
   const [date, setDate] = useState(
     initial?.kind === "once" ? initial.date : new Date().toISOString().slice(0, 10),
@@ -814,6 +831,7 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
 
   const buildTrigger = (): Trigger | null => {
     if (mode === "startup") return { kind: "startup" };
+    if (mode === "keepalive") return { kind: "keepAlive" };
     if (freq === "cron") {
       const expr = cronExpr.trim();
       return expr ? { kind: "cron", expr } : null;
@@ -836,7 +854,13 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCancel();
+      if (e.key === "Escape") {
+        if (terminalOpenRef.current) {
+          setTerminalOpen(false);
+          return;
+        }
+        onCancel();
+      }
     };
     window.addEventListener("keydown", onKey);
     firstField.current?.focus();
@@ -860,6 +884,31 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
     });
     return () => { cancelled = true; };
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    api.getTerminals().then((list) => {
+      if (cancelled) return;
+      const available = list.filter((t) => t.available);
+      setTerminals(available.length ? available : [{ id: "cmd", label: "Command Prompt (cmd)", available: true }]);
+      setTerminal((prev) => {
+        if (prev && prev !== "default" && available.some((t) => t.id === prev)) return prev;
+        return available[0]?.id ?? prev ?? "cmd";
+      });
+    }).catch(() => {
+      if (cancelled) return;
+    });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (!terminalOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (!terminalRef.current?.contains(e.target as Node)) setTerminalOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [terminalOpen]);
 
   useEffect(() => {
     if (!agentCli) {
@@ -941,6 +990,7 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
               preCommand: runMode === "agentPrompt" ? (preCommand.trim() || undefined) : undefined,
               postCommand: runMode === "agentPrompt" ? (postCommand.trim() || undefined) : undefined,
               autoSwitchModel: runMode === "agentPrompt" ? autoSwitchModel : undefined,
+              terminal: runMode === "command" ? (terminal || "default") : undefined,
             },
             entry ? false : startNow,
           );
@@ -998,15 +1048,78 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
         </div>
 
         {runMode === "command" ? (
-          <label className="modal-field">
-            <span>Command</span>
-            <input
-              className="mono"
-              value={command}
-              onChange={(e) => setCommand(e.target.value)}
-              placeholder="e.g. npm run dev"
-            />
-          </label>
+          <>
+            <label className="modal-field">
+              <span>Command</span>
+              <input
+                className="mono"
+                value={command}
+                onChange={(e) => setCommand(e.target.value)}
+                placeholder="e.g. npm run dev"
+              />
+            </label>
+            <div className="modal-field">
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <TerminalIcon className="icon-sm" />
+                Terminal
+              </span>
+              <div className="terminal-picker" ref={terminalRef}>
+                <button
+                  type="button"
+                  className="terminal-picker-trigger mono"
+                  onClick={() => {
+                    setTerminalOpen((o) => {
+                      const next = !o;
+                      if (next && terminalRef.current) {
+                        const r = terminalRef.current.getBoundingClientRect();
+                        setTerminalMenuPos({ top: r.bottom + 4, left: r.left, width: r.width });
+                      }
+                      return next;
+                    });
+                  }}
+                  aria-haspopup="listbox"
+                  aria-expanded={terminalOpen}
+                >
+                  <span className="terminal-picker-left">
+                    <TerminalBrandIcon id={terminals.find((t) => t.id === terminal)?.id ?? terminal} className="icon-sm" />
+                    <span>
+                      {terminals.find((t) => t.id === terminal)?.label
+                        ?? (terminal === "default" || terminals.length === 0 ? "Loading terminals…" : terminal)}
+                    </span>
+                  </span>
+                  <ChevronDownIcon className="icon-sm" />
+                </button>
+                {terminalOpen && (
+                  <div
+                    className="terminal-picker-menu"
+                    role="listbox"
+                    style={terminalMenuPos ? { position: "fixed", top: terminalMenuPos.top, left: terminalMenuPos.left, width: terminalMenuPos.width, right: "auto" } : undefined}
+                  >
+                    {terminals.length === 0 ? (
+                      <div className="terminal-picker-option muted">Loading terminals…</div>
+                    ) : (
+                      terminals.filter((t) => t.available).map((t) => (
+                        <button
+                          key={t.id}
+                          type="button"
+                          role="option"
+                          aria-selected={terminal === t.id}
+                          className={`terminal-picker-option ${terminal === t.id ? "selected" : ""}`}
+                          onClick={() => {
+                            setTerminal(t.id);
+                            setTerminalOpen(false);
+                          }}
+                        >
+                          <TerminalBrandIcon id={t.id} className="icon-sm" />
+                          <span>{t.label}</span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </>
         ) : (
           <>
             <div className="modal-field">
@@ -1125,6 +1238,15 @@ function EntryForm({ entry, onSubmit, onCancel }: EntryFormProps) {
                 onChange={() => setMode("startup")}
               />
               When the app starts
+            </label>
+            <label className={`radio ${mode === "keepalive" ? "on" : ""}`}>
+              <input
+                type="radio"
+                name="trigger-mode"
+                checked={mode === "keepalive"}
+                onChange={() => setMode("keepalive")}
+              />
+              Keep alive
             </label>
             <label className={`radio ${mode === "schedule" ? "on" : ""}`}>
               <input
@@ -2425,6 +2547,7 @@ function MainApp() {
       preCommand?: string;
       postCommand?: string;
       autoSwitchModel?: boolean;
+      terminal?: string;
     },
     startNow: boolean,
   ) => {

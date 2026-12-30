@@ -6,6 +6,7 @@ pub mod alias_cmd;
 pub mod autostart;
 pub mod manager;
 pub mod model;
+pub mod terminal;
 pub mod trigger;
 
 pub use manager::Manager;
@@ -13,6 +14,7 @@ pub use model::{
     Alerts, Alias, AliasArgRule, AliasCommand, AliasRuleMode, AliasRuleOp, CustomSound, Entry,
     ErrorPolicy, Event, LogLine, Settings, Trigger,
 };
+pub use terminal::TerminalInfo;
 
 /// Bundle identifier; also the folder name inside the OS config directory.
 pub const IDENTIFIER: &str = "com.seremtitus.onstartup";

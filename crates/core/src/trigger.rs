@@ -23,7 +23,7 @@ pub fn due_stamp(entry: &Entry) -> Option<String> {
 
 fn scheduled_instant(entry: &Entry, now: NaiveDateTime) -> Option<NaiveDateTime> {
     let scheduled = match &entry.trigger {
-        Trigger::Startup => return None,
+        Trigger::Startup | Trigger::KeepAlive => return None,
         Trigger::Interval { days, hours, minutes, seconds } => {
             let total_secs = (*days as i64) * 86400 + (*hours as i64) * 3600 + (*minutes as i64) * 60 + (*seconds as i64);
             let total_secs = total_secs.max(1);

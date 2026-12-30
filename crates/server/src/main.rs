@@ -92,6 +92,7 @@ struct AgentCliInfo {
 }
 
 static AGENT_CLI_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<Vec<AgentCliInfo>>>> = std::sync::OnceLock::new();
+static TERMINAL_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<Vec<on_start_up_core::TerminalInfo>>>> = std::sync::OnceLock::new();
 static AGENT_OPTIONS_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (Vec<String>, Vec<String>)>>> = std::sync::OnceLock::new();
 
 fn detect_agent_clis_uncached() -> Vec<AgentCliInfo> {
@@ -139,6 +140,24 @@ fn detect_agent_clis() -> Vec<AgentCliInfo> {
 
 async fn get_agent_clis() -> Json<Value> {
     Json(json!({ "available": detect_agent_clis() }))
+}
+
+fn detect_terminals_cached() -> Vec<on_start_up_core::TerminalInfo> {
+    let cell = TERMINAL_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cell.lock() {
+        if let Some(v) = guard.as_ref() {
+            return v.clone();
+        }
+    }
+    let fresh = on_start_up_core::terminal::available_terminals();
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some(fresh.clone());
+    }
+    fresh
+}
+
+async fn get_terminals() -> Json<Value> {
+    Json(json!({ "available": detect_terminals_cached() }))
 }
 
 fn command_output_silent(program: &str, args: &[&str]) -> Option<String> {
@@ -979,6 +998,7 @@ async fn main() {
         .route("/api/ping", get(ping))
         .route("/api/agent-clis", get(get_agent_clis))
         .route("/api/agent-options", get(get_agent_options))
+        .route("/api/terminals", get(get_terminals))
         .route("/api/state", get(get_state))
         .route("/api/entries", post(add_entry).put(update_entry))
         .route("/api/entries/remove", post(remove_entry))
